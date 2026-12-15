@@ -1,0 +1,25 @@
+name: brainframe_sync
+description: >-
+  Peer-to-peer sync protocol for crdt_lf documents: signed, encrypted records
+  exchanged between peers. Networking and record checking only, no storage.
+version: 0.0.1
+repository: https://github.com/BrainFrameTech/brainframe-sync
+issue_tracker: https://github.com/BrainFrameTech/brainframe-sync/issues
+# Guards against publishing by accident. Remove when the wire format is stable
+# enough to support on pub.dev.
+publish_to: none
+
+environment:
+  # CI pins this exact SDK (.github/workflows/ci.yml), because formatter output
+  # depends on the version. It matches the Dart in brainframe's Flutter pin.
+  sdk: ^3.12.2
+
+dependencies:
+  # Used for its data types only; see lib/src/crdt_types.dart. Keep both ranges
+  # compatible with brainframe's, since one app resolves a single version.
+  crdt_lf: ^3.5.0
+  hlc_dart: ^1.1.0+2
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.31.0

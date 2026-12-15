@@ -1,0 +1,23 @@
+# Dart
+.dart_tool/
+/build/
+/coverage/
+**/doc/api/
+*.log
+
+# A library package: each app that uses it resolves its own versions.
+pubspec.lock
+
+# Written by tool/coverage.dart while it runs.
+/test/all_files_test.dart
+
+# Local agent and editor files. AGENTS.md is a per-machine copy of CLAUDE.md
+# and is never committed.
+/AGENTS.md
+.claude/settings.local.json
+.codex/
+.review/
+.idea/
+*.iml
+.vscode/
+.DS_Store

@@ -1,0 +1,37 @@
+# Local hooks. One-time setup after cloning:
+#   dart pub get
+#   pre-commit install --hook-type pre-commit --hook-type pre-push
+# Needs pre-commit, Node 20+, markdownlint-cli2 and Dart on PATH.
+#
+# The Dart hooks run through tool/without_git_env.js; its header says why.
+# CI (.github/workflows/ci.yml) runs the same checks and is the real gate.
+repos:
+  - repo: local
+    hooks:
+      - id: markdownlint
+        name: markdownlint-cli2 (auto-fix)
+        language: system
+        entry: markdownlint-cli2 --fix
+        files: \.md$
+        stages: [pre-commit]
+      - id: dart-format
+        name: dart format (auto-fix)
+        language: system
+        entry: node tool/without_git_env.js dart format lib test tool
+        files: \.dart$
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: dart-analyze
+        name: dart analyze
+        language: system
+        entry: node tool/without_git_env.js dart analyze --fatal-infos
+        files: \.(dart|yaml)$
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: coverage
+        name: tests and coverage (>=90%)
+        language: system
+        entry: node tool/without_git_env.js dart run tool/coverage.dart
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push]
