@@ -6,8 +6,9 @@ Dart package. It is meant to exchange signed, encrypted edit records between
 peers that keep the same [`crdt_lf`](https://pub.dev/packages/crdt_lf)
 documents.
 
-> **Status: just started.** There is no protocol code yet. The wire format will
-> be unstable and unreviewed for some time. Do not use it for real data.
+> **Status: just started.** Peers can find each other on a local network, but
+> not connect or sync yet. The protocol will be unstable and unreviewed for some
+> time. Do not use it for real data.
 
 ## What it covers
 
@@ -26,6 +27,14 @@ peer that has no user interface.
 The design documents live in the BrainFrame repository, under
 [`docs/p2p-sync`](https://github.com/BrainFrameTech/brainframe/tree/main/docs/p2p-sync).
 The threat model and the protocol are both drafts.
+
+## Try it
+
+Run this on two devices on the same network. Each lists the other:
+
+```bash
+dart run example/discover.dart
+```
 
 ## Development
 

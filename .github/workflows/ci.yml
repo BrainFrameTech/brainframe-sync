@@ -16,7 +16,7 @@ jobs:
         with:
           sdk: 3.12.2 # formatter output depends on it; see pubspec.yaml
       - run: dart pub get
-      - run: dart format --output=none --set-exit-if-changed lib test tool
+      - run: dart format --output=none --set-exit-if-changed lib test tool example
       - run: dart analyze --fatal-infos
       - run: dart run tool/coverage.dart
   markdownlint:

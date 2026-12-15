@@ -66,6 +66,17 @@ mDNS port can also receive packets sent directly from outside the network, and
 Dart can't tell those apart. Networks that give devices public addresses, such
 as some universities, need a known address instead.
 
+**This rule covers discovery only.** It does not limit which addresses a peer
+can connect to or accept connections from:
+
+- A hosted peer, such as the blind peer service, is reached at a known address.
+  The connection layer has to accept public addresses, and needs its own
+  protection against being pointed at internal ones.
+- A hosted peer should not run discovery. It has no local peers to find, and
+  would only announce itself to its neighbours in the data center.
+- IPv6 needs a different check, because devices on a home network normally have
+  public IPv6 addresses.
+
 ### 5. Limit everything a stranger controls
 
 | Limit | Starting value |
@@ -85,6 +96,17 @@ as some universities, need a known address instead.
 **What remains:** an attacker on the network can forge source addresses and
 fill the table, hiding real peers. Connecting to a known address still works.
 Limiting how many candidates are *tried* belongs to the connection work.
+
+**Why the candidate limits are low.** They are estimates. Memory is not the
+reason: each candidate is an address we may try to connect to, which costs real
+work on a Raspberry Pi. They are private to each device, so they can change
+after trying real networks without breaking anything between peers.
+
+**Where 64 is too few.** At a conference with more than 64 BrainFrame devices on
+one network, strangers could fill the table before a person's own devices
+appear. A bigger table would still mean trying every stranger. The fix is the
+recognition tag described under "Settled in review". Until then, connecting to a
+known address avoids the problem.
 
 ### 6. Write our own small mDNS code
 
@@ -136,9 +158,18 @@ straight to the connection layer.
 
 ## What has been tested
 
-On Linux, two Dart sockets shared port 5353 with the running system mDNS
-service, and one received the other's multicast packet. This was on the loopback
-interface only. Real Wi-Fi, macOS, Windows and Android are untested.
+On Linux, with real sockets:
+
+- Two links exchanged a packet on the loopback interface while the system's own
+  mDNS service was running. This is an automated test.
+- Two copies of the demo, in containers on an isolated network, found each
+  other, noticed a clean stop, and reconnected under a new name after one
+  changed address.
+
+A device that changes address can't always say goodbye from the old one, so the
+old candidate may stay listed for up to 2 minutes.
+
+Real Wi-Fi, the Raspberry Pi, macOS, Windows and Android are untested.
 
 ## How we will know it works
 

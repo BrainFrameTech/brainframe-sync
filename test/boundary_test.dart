@@ -42,7 +42,7 @@ void main() {
   test('every Dart file carries the MPL notice', () {
     const notice = 'subject to the terms of the Mozilla Public';
     final offenders = [
-      for (final directory in ['lib', 'test', 'tool'])
+      for (final directory in ['lib', 'test', 'tool', 'example'])
         for (final file in dartFiles(directory))
           if (!file.readAsStringSync().contains(notice)) slashed(file),
     ];

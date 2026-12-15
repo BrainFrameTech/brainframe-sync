@@ -17,7 +17,7 @@ repos:
       - id: dart-format
         name: dart format (auto-fix)
         language: system
-        entry: node tool/without_git_env.js dart format lib test tool
+        entry: node tool/without_git_env.js dart format lib test tool example
         files: \.dart$
         pass_filenames: false
         stages: [pre-commit]
