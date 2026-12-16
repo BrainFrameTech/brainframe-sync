@@ -2,4 +2,5 @@
 
 ## 0.0.1
 
-- Package scaffold. No protocol code yet.
+- Package scaffold.
+- Peer discovery on the local network, over mDNS.

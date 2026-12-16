@@ -18,7 +18,7 @@ the change; the human reviews it before it merges.
 3. Before committing, make these pass:
 
    ```bash
-   dart format lib test tool
+   dart format lib test tool example
    dart analyze --fatal-infos
    markdownlint-cli2
    ```

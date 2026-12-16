@@ -9,3 +9,6 @@
 library;
 
 export 'src/crdt_types.dart';
+export 'src/discovery/in_memory_discovery.dart';
+export 'src/discovery/mdns_discovery.dart' show MdnsDiscovery;
+export 'src/discovery/peer_discovery.dart' hide checkPort;
