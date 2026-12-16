@@ -169,7 +169,11 @@ On Linux, with real sockets:
 A device that changes address can't always say goodbye from the old one, so the
 old candidate may stay listed for up to 2 minutes.
 
-Real Wi-Fi, the Raspberry Pi, macOS, Windows and Android are untested.
+On a real local network, by hand on 2026-12-16: the demo ran on two Linux
+machines, a Windows virtual machine and a Raspberry Pi. All of them saw the
+others appear and disappear.
+
+Android, macOS and iOS are untested.
 
 ## How we will know it works
 
