@@ -12,6 +12,10 @@ abstract interface class PeerDiscovery {
   /// Candidates appearing and disappearing.
   ///
   /// A broadcast stream, so listen before calling [start] to miss nothing.
+  ///
+  /// On some platforms it can also carry errors, such as
+  /// [LocalNetworkAccessDenied] when the user refuses access while discovery
+  /// is running. Discovery keeps running after an error.
   Stream<DiscoveryEvent> get events;
 
   /// Announces [port] under a new random name and starts listening.
@@ -78,6 +82,17 @@ final class Candidate {
 
   @override
   String toString() => '${address.address}:$port ($name)';
+}
+
+/// The operating system refused access to the local network, usually because
+/// the user declined the permission prompt.
+final class LocalNetworkAccessDenied implements Exception {
+  /// Creates the exception.
+  const LocalNetworkAccessDenied();
+
+  @override
+  String toString() =>
+      'LocalNetworkAccessDenied: access to the local network was refused';
 }
 
 /// Throws unless [port] is one a peer can listen on.

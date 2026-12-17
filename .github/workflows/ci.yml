@@ -27,3 +27,37 @@ jobs:
         with:
           node-version: 22
       - run: npx --yes markdownlint-cli2@0.24.0
+  # The Flutter plugin in flutter/: Dart checks, then a build of the example
+  # app, which is what compiles the Kotlin.
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.44.4 # the version brainframe pins
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test example/lib
+      - run: flutter analyze
+      - run: dart run ../tool/coverage.dart
+      - name: The Android code compiles
+        working-directory: flutter/example
+        run: flutter build apk --debug
+  # Compiles the Swift. There is no Mac to do it locally.
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.44.4
+          cache: true
+      - name: The iOS code compiles
+        working-directory: flutter/example
+        run: flutter build ios --simulator --debug

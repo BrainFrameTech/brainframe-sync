@@ -123,14 +123,20 @@ From reading its source, `mdns_dart` answers queries but never announces itself
 unprompted or says goodbye. It uses the claimed address, and the table it fills
 from replies has no limit. Fixing those would mean replacing most of it.
 
-### 7. Let the app supply its own version
+### 7. One interface, an implementation for each platform
 
-Discovery is an interface with three implementations:
+Discovery is an interface. Its implementations:
 
-- **mDNS in plain Dart**, for desktops, the Raspberry Pi and headless peers
-- **In memory**, for tests
-- **The phone's system service**, written later in brainframe, since it needs
-  Flutter
+| Implementation | For | Package |
+| --- | --- | --- |
+| `MdnsDiscovery`, mDNS in plain Dart | Desktops, the Raspberry Pi, headless peers | `brainframe_sync` |
+| `InMemoryNetwork` | Tests | `brainframe_sync` |
+| `AndroidDiscovery` | Android | `brainframe_sync_flutter` |
+| `IosDiscovery` | iOS | `brainframe_sync_flutter` |
+
+The phone versions need Flutter to reach Kotlin and Swift, so they live in a
+separate plugin package in `flutter/`. `brainframe_sync` stays pure Dart.
+`createPeerDiscovery()` in the plugin picks the right one.
 
 ```dart
 abstract interface class PeerDiscovery {
@@ -156,6 +162,50 @@ final class Candidate {
 Connecting to a known address needs no discovery. The app passes that address
 straight to the connection layer.
 
+### 8. Android runs our own mDNS code
+
+Android lets apps send and receive multicast, so `AndroidDiscovery` reuses
+`MdnsDiscovery`, with its tests and limits. It adds three things:
+
+- **Permission.** From Android 17, an app that targets Android 17 needs the
+  `ACCESS_LOCAL_NETWORK` permission, which the user grants, for any local
+  network traffic. That includes mDNS and every later connection to a peer, so
+  Android's own discovery service would not avoid it. The plugin asks when
+  discovery starts. Apps that target older versions must not declare it.
+- **A multicast lock.** Many phones drop multicast packets to save battery
+  unless an app holds one. It is held only while discovery runs.
+- **Wi-Fi and Ethernet only.** Discovery uses only interfaces named like Wi-Fi,
+  Ethernet or the phone's own hotspot, so a phone never announces itself on its
+  mobile data network. Dart gets no interface types, only names.
+
+Android's own mDNS service shares port 5353 with us, at least on the Android 16
+emulator. If a real phone ever refuses, the fallback is Android's discovery
+service, `NsdManager`.
+
+### 9. iOS uses Bonjour
+
+iOS lets an app send its own multicast packets only with an entitlement that
+Apple has to approve. Bonjour, the system's mDNS service, needs no entitlement
+for a named service type like ours. `IosDiscovery` asks Bonjour to announce and
+browse, using its C interface (`dns_sd`), which can announce a port that Dart
+owns.
+
+- The app lists `_brainframe._tcp` under `NSBonjourServices` and explains its
+  use under `NSLocalNetworkUsageDescription`. iOS asks the user the first time.
+  A refusal reaches the app as `LocalNetworkAccessDenied`.
+- The announcement is the same as on other platforms. Left to itself, Bonjour
+  would name the phone's own host, which is often based on the owner's name,
+  so the plugin registers an address record for the random name and announces
+  that instead. Bonjour sends it, so goodbyes and repeats follow its timing.
+- **Bonjour reports announced addresses, not where packets came from**, so
+  decision 4 can't apply. The private address rule is the only check, as
+  decision 4 foresaw.
+- Bonjour reports removals itself, so candidates have no lifetime on iOS.
+- The Swift side follows at most 64 peers and looks up at most 16 at once,
+  matching the Dart limits. Each lookup gives up after 5 seconds. A peer that
+  appears while 16 lookups are in progress is skipped until it announces itself
+  again after a restart, so a crowd arriving at once can hide some peers.
+
 ## What has been tested
 
 On Linux, with real sockets:
@@ -173,7 +223,14 @@ On a real local network, by hand on 2026-12-16: the demo ran on two Linux
 machines, a Windows virtual machine and a Raspberry Pi. All of them saw the
 others appear and disappear.
 
-Android, macOS and iOS are untested.
+On two Android 16 emulators sharing a virtual Wi-Fi network, on 2026-12-17:
+the example app on each found the other, and reported it lost when it stopped.
+Our socket shared port 5353 with Android's own mDNS service, and the multicast
+lock was held only while discovery ran. Each emulator also has an `eth0`
+interface of its own, which the filter accepts.
+
+Untested: a real Android phone, the Android 17 permission prompt, macOS and
+iOS. The iOS code is compiled by CI on a Mac, but has not run.
 
 ## How we will know it works
 

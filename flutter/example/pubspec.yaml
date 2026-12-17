@@ -1,0 +1,20 @@
+name: brainframe_sync_flutter_example
+description: Lists the BrainFrame peers a phone finds on the local network.
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  brainframe_sync:
+    path: ../../
+  brainframe_sync_flutter:
+    path: ../
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

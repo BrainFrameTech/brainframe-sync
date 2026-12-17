@@ -42,11 +42,15 @@ final class CandidateTable {
   int get length => _entries.length;
 
   /// Adds [candidate], or keeps it for longer if it is already here.
-  void announce(Candidate candidate, Duration lifetime) {
+  ///
+  /// It is kept for [lifetime], at most [maxLifetime]. A null lifetime keeps
+  /// it until [goodbye] or [forget], for platforms that report removals
+  /// themselves.
+  void announce(Candidate candidate, Duration? lifetime) {
     final key = (candidate.address, candidate.name);
     final known = _entries[key];
     if (known != null && known.candidate == candidate) {
-      known.expiry.cancel();
+      known.expiry?.cancel();
       known.expiry = _expireAfter(key, lifetime);
       return;
     }
@@ -63,6 +67,10 @@ final class CandidateTable {
   void goodbye(InternetAddress address, String name) =>
       _remove((address, name));
 
+  /// Removes every candidate called [name], at any address.
+  void forget(String name) =>
+      _entries.keys.where((key) => key.$2 == name).toList().forEach(_remove);
+
   /// Removes every candidate.
   void clear() => _entries.keys.toList().forEach(_remove);
 
@@ -70,15 +78,18 @@ final class CandidateTable {
       _entries.length >= maxTotal ||
       _entries.keys.where((key) => key.$1 == address).length >= maxPerAddress;
 
-  Timer _expireAfter((InternetAddress, String) key, Duration lifetime) => Timer(
-    lifetime < maxLifetime ? lifetime : maxLifetime,
-    () => _remove(key),
-  );
+  Timer? _expireAfter((InternetAddress, String) key, Duration? lifetime) =>
+      lifetime == null
+      ? null
+      : Timer(
+          lifetime < maxLifetime ? lifetime : maxLifetime,
+          () => _remove(key),
+        );
 
   void _remove((InternetAddress, String) key) {
     final entry = _entries.remove(key);
     if (entry == null) return;
-    entry.expiry.cancel();
+    entry.expiry?.cancel();
     onEvent(CandidateLost(entry.candidate));
   }
 }
@@ -87,5 +98,5 @@ final class _Entry {
   _Entry(this.candidate, this.expiry);
 
   final Candidate candidate;
-  Timer expiry;
+  Timer? expiry;
 }

@@ -1,0 +1,35 @@
+name: brainframe_sync_flutter
+description: >-
+  Peer discovery for brainframe_sync on Android and iOS, using each platform's
+  rules for the local network.
+version: 0.0.1
+repository: https://github.com/BrainFrameTech/brainframe-sync/tree/main/flutter
+issue_tracker: https://github.com/BrainFrameTech/brainframe-sync/issues
+# Guards against publishing by accident, like brainframe_sync itself.
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+  # CI pins Flutter 3.44.4, the version brainframe uses.
+  flutter: '>=3.44.0'
+
+dependencies:
+  # Replaced by a version range once brainframe_sync is on pub.dev.
+  brainframe_sync:
+    path: ../
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: tech.brainframe.sync.flutter
+        pluginClass: BrainframeSyncFlutterPlugin
+      ios:
+        pluginClass: BrainframeSyncFlutterPlugin

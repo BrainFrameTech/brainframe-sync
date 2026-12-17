@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- mDNS runs over the network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- For the multicast lock, held only while discovery runs. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!--
+      ACCESS_LOCAL_NETWORK is left to the app: Android asks apps that target
+      Android 16 or older not to declare it.
+    -->
+</manifest>

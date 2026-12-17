@@ -1,6 +1,9 @@
 include: package:lints/recommended.yaml
 
 analyzer:
+  # The Flutter plugin is analyzed with Flutter's tools; see flutter/.
+  exclude:
+    - flutter/**
   language:
     strict-casts: true
     strict-inference: true
