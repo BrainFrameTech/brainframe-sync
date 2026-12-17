@@ -5,7 +5,7 @@ platform has its own rules for the local network, so the core package can't
 cover them in plain Dart.
 
 > **Status: early.** Android works between two emulators, but is untested on a
-> real phone. The iOS code has not been compiled yet.
+> real phone. The iOS code compiles, but has not run on any device.
 
 ```dart
 final discovery = createPeerDiscovery();
