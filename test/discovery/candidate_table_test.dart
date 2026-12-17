@@ -5,7 +5,6 @@
 import 'dart:io';
 
 import 'package:brainframe_sync/brainframe_sync.dart';
-import 'package:brainframe_sync/src/discovery/candidate_table.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:test/test.dart';
 
@@ -88,5 +87,20 @@ void main() {
     expect(log, isNot(contains('-real:1')));
     table.clear();
     expect(table.length, 0);
+  });
+
+  test('without a lifetime, a candidate stays until it is forgotten', () {
+    fakeAsync((async) {
+      table.announce(Candidate(name: 'a', address: host(1), port: 1), null);
+      table.announce(Candidate(name: 'a', address: host(2), port: 1), null);
+      async.elapse(const Duration(days: 1));
+      expect(table.length, 2);
+      table.forget('a');
+      expect(log, ['+a:1', '+a:1', '-a:1', '-a:1']);
+    });
+  });
+
+  test('the exception explains itself', () {
+    expect('${const LocalNetworkAccessDenied()}', contains('local network'));
   });
 }

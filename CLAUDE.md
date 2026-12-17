@@ -31,6 +31,11 @@ merging.
 
 `test/boundary_test.dart` checks the parts of this that can be checked.
 
+The Flutter plugin in `brainframe_sync_flutter/` holds what needs Flutter: the
+Android and iOS code. Its folder name must match its package name, or Swift
+Package Manager refuses it. It follows the same boundary, and anything
+that doesn't need Flutter belongs in the core package.
+
 ## Design documents
 
 They live in the brainframe repo, under `docs/p2p-sync/`, usually checked out at

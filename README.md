@@ -28,6 +28,12 @@ The design documents live in the BrainFrame repository, under
 [`docs/p2p-sync`](https://github.com/BrainFrameTech/brainframe/tree/main/docs/p2p-sync).
 The threat model and the protocol are both drafts.
 
+## Phones
+
+Android and iOS each have their own rules for the local network, which plain
+Dart can't follow. The Flutter plugin
+[`brainframe_sync_flutter`](brainframe_sync_flutter/README.md) handles them.
+
 ## Try it
 
 Run this on two devices on the same network. Each lists the other:

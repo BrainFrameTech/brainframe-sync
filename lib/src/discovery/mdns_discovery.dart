@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'announcement.dart';
 import 'candidate_table.dart';
 import 'dns_message.dart';
 import 'multicast_link.dart';
@@ -18,21 +19,30 @@ import 'peer_discovery.dart';
 final class MdnsDiscovery implements PeerDiscovery {
   /// Creates a discovery that is not running yet.
   ///
-  /// [openLink] replaces the network in tests.
-  MdnsDiscovery({this._openLink = UdpMulticastLink.open});
+  /// It uses every IPv4 network interface for which [includeInterface] returns
+  /// true, or all of them if it is null.
+  MdnsDiscovery({bool Function(NetworkInterface interface)? includeInterface})
+    : _openLink = (() => UdpMulticastLink.open(
+        listInterfaces: () async => [
+          for (final interface in await NetworkInterface.list(
+            type: InternetAddressType.IPv4,
+          ))
+            if (includeInterface?.call(interface) ?? true) interface,
+        ],
+      ));
 
-  /// The service type every peer announces.
-  static const serviceType = '_brainframe._tcp.local';
+  /// Creates a discovery that uses [openLink] in place of the network. For
+  /// tests.
+  MdnsDiscovery.withLink(this._openLink);
 
-  /// The version of the announcement format.
-  static const version = 0;
+  /// The service type every peer announces, with its domain.
+  static const serviceType = '${Announcement.serviceType}.local';
 
-  static const _versionEntry = 'v=$version';
+  static const _versionEntry = Announcement.versionEntry;
   static const _lifetime = CandidateTable.maxLifetime;
   static const _queryInterval = Duration(seconds: 60);
   static const _minimumGap = Duration(seconds: 1);
   static const _retryInterval = Duration(seconds: 15);
-  static final _namePattern = RegExp(r'^[0-9a-f]{32}$');
 
   final Future<MulticastLink> Function() _openLink;
   final _random = Random.secure();
@@ -53,7 +63,7 @@ final class MdnsDiscovery implements PeerDiscovery {
   Future<void> start({required int port}) async {
     checkPort(port);
     if (_session != null) throw StateError('Discovery is already running');
-    final session = _session = _Session(port, _newName());
+    final session = _session = _Session(port, Announcement.newName());
     try {
       await _connect(session);
     } on Object {
@@ -109,7 +119,7 @@ final class MdnsDiscovery implements PeerDiscovery {
   Future<void> _changeNetwork(_Session old) async {
     if (!identical(_session, old)) return;
     _disconnect(old);
-    final session = _session = _Session(old.port, _newName());
+    final session = _session = _Session(old.port, Announcement.newName());
     try {
       await _connect(session);
     } on SocketException {
@@ -170,7 +180,7 @@ final class MdnsDiscovery implements PeerDiscovery {
   void _handleResponse(_Session session, Datagram packet, DnsMessage message) {
     // mDNS requires responses to come from its own port.
     if (packet.port != UdpMulticastLink.port) return;
-    if (!isPrivateAddress(packet.address)) return;
+    if (!Announcement.isPrivateAddress(packet.address)) return;
 
     final current = {
       for (final record in message.records)
@@ -203,24 +213,8 @@ final class MdnsDiscovery implements PeerDiscovery {
     const suffix = '.$serviceType';
     if (!instance.endsWith(suffix)) return null;
     final name = instance.substring(0, instance.length - suffix.length);
-    return _namePattern.hasMatch(name) ? name : null;
+    return Announcement.isName(name) ? name : null;
   }
-
-  String _newName() => [
-    for (var i = 0; i < 16; i++)
-      _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-  ].join();
-}
-
-/// Whether [address] is in one of the IPv4 ranges set aside for local networks.
-bool isPrivateAddress(InternetAddress address) {
-  if (address.type != InternetAddressType.IPv4) return false;
-  return switch (address.rawAddress) {
-    [10, ...] => true,
-    [172, >= 16 && <= 31, ...] => true,
-    [192, 168, ...] => true,
-    _ => false,
-  };
 }
 
 /// One run under one random name.

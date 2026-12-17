@@ -23,8 +23,17 @@ the change; the human reviews it before it merges.
    markdownlint-cli2
    ```
 
+   For changes under `brainframe_sync_flutter/`, also run there:
+
+   ```bash
+   dart format lib test example/lib
+   flutter analyze
+   ```
+
 4. Push the branch and open a pull request. The pre-push hook runs the tests
-   and the 90% coverage check. Do not merge before the human approves.
+   and the 90% coverage check, for the plugin too when it changed. CI also
+   builds the example app for Android and, on a Mac, for iOS. Do not merge
+   before the human approves.
 5. Squash-merge, then return to `main` and pull:
 
    ```bash

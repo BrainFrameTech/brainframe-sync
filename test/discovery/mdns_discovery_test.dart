@@ -9,8 +9,6 @@ import 'dart:typed_data';
 
 import 'package:brainframe_sync/brainframe_sync.dart';
 import 'package:brainframe_sync/src/discovery/dns_message.dart';
-import 'package:brainframe_sync/src/discovery/mdns_discovery.dart'
-    show isPrivateAddress;
 import 'package:brainframe_sync/src/discovery/multicast_link.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:test/test.dart';
@@ -70,7 +68,7 @@ void main() {
   setUp(() => network = FakeNetwork());
 
   MdnsDiscovery device(String address, [List<DiscoveryEvent>? log]) {
-    final discovery = MdnsDiscovery(openLink: () => network.join(address));
+    final discovery = MdnsDiscovery.withLink(() => network.join(address));
     if (log != null) discovery.events.listen(log.add);
     return discovery;
   }
@@ -182,12 +180,10 @@ void main() {
     fakeAsync((async) {
       var failures = 0;
       final log = <DiscoveryEvent>[];
-      final discovery = MdnsDiscovery(
-        openLink: () async {
-          if (failures-- > 0) throw const SocketException('no network');
-          return network.join('10.0.0.1');
-        },
-      )..events.listen(log.add);
+      final discovery = MdnsDiscovery.withLink(() async {
+        if (failures-- > 0) throw const SocketException('no network');
+        return network.join('10.0.0.1');
+      })..events.listen(log.add);
       run(async, discovery.start(port: 1));
       network.deliver(announcement(), '10.0.0.9');
       async.flushMicrotasks();
@@ -313,12 +309,10 @@ void main() {
 
   test('a failed start can be tried again', () async {
     var fail = true;
-    final discovery = MdnsDiscovery(
-      openLink: () async {
-        if (fail) throw const SocketException('in use');
-        return network.join('10.0.0.1');
-      },
-    );
+    final discovery = MdnsDiscovery.withLink(() async {
+      if (fail) throw const SocketException('in use');
+      return network.join('10.0.0.1');
+    });
     await expectLater(
       discovery.start(port: 1),
       throwsA(isA<SocketException>()),
@@ -335,23 +329,5 @@ void main() {
     await starting;
     expect(network.links, isEmpty);
     expect(network.sent, isEmpty);
-  });
-
-  test('only private IPv4 addresses count as local', () {
-    bool isLocal(String address) => isPrivateAddress(InternetAddress(address));
-    expect(
-      ['10.1.2.3', '172.16.0.1', '172.31.0.1', '192.168.1.1'].every(isLocal),
-      isTrue,
-    );
-    expect(
-      [
-        '172.15.0.1',
-        '172.32.0.1',
-        '192.169.0.1',
-        '1.1.1.1',
-        '::1',
-      ].any(isLocal),
-      isFalse,
-    );
   });
 }
