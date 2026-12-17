@@ -2,7 +2,7 @@
 #   dart pub get
 #   pre-commit install --hook-type pre-commit --hook-type pre-push
 # Needs pre-commit, Node 20+, markdownlint-cli2, Dart and Flutter on PATH. The
-# Flutter hooks run only when files under flutter/ change.
+# Flutter hooks run only when files under brainframe_sync_flutter/ change.
 #
 # The Dart hooks run through tool/without_git_env.js; its header says why.
 # CI (.github/workflows/ci.yml) runs the same checks and is the real gate.
@@ -20,7 +20,7 @@ repos:
         language: system
         entry: >-
           node tool/without_git_env.js dart format lib test tool example
-          flutter/lib flutter/test flutter/example/lib
+          brainframe_sync_flutter/lib brainframe_sync_flutter/test brainframe_sync_flutter/example/lib
         files: \.dart$
         pass_filenames: false
         stages: [pre-commit]
@@ -29,14 +29,14 @@ repos:
         language: system
         entry: node tool/without_git_env.js dart analyze --fatal-infos
         files: \.(dart|yaml)$
-        exclude: ^flutter/
+        exclude: ^brainframe_sync_flutter/
         pass_filenames: false
         stages: [pre-commit]
       - id: flutter-analyze
         name: flutter analyze (plugin)
         language: system
-        entry: node tool/without_git_env.js --cwd=flutter flutter analyze
-        files: ^flutter/.*\.(dart|yaml)$
+        entry: node tool/without_git_env.js --cwd=brainframe_sync_flutter flutter analyze
+        files: ^brainframe_sync_flutter/.*\.(dart|yaml)$
         pass_filenames: false
         stages: [pre-commit]
       - id: coverage
@@ -50,8 +50,8 @@ repos:
         name: plugin tests and coverage (>=90%)
         language: system
         entry: >-
-          node tool/without_git_env.js --cwd=flutter
+          node tool/without_git_env.js --cwd=brainframe_sync_flutter
           dart run ../tool/coverage.dart
-        files: ^(flutter/|lib/|tool/coverage\.dart$)
+        files: ^(brainframe_sync_flutter/|lib/|tool/coverage\.dart$)
         pass_filenames: false
         stages: [pre-push]

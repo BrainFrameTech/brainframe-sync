@@ -27,13 +27,13 @@ jobs:
         with:
           node-version: 22
       - run: npx --yes markdownlint-cli2@0.24.0
-  # The Flutter plugin in flutter/: Dart checks, then a build of the example
+  # The Flutter plugin in brainframe_sync_flutter/: Dart checks, then a build of the example
   # app, which is what compiles the Kotlin.
   flutter:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: flutter
+        working-directory: brainframe_sync_flutter
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -46,7 +46,7 @@ jobs:
       - run: flutter analyze
       - run: dart run ../tool/coverage.dart
       - name: The Android code compiles
-        working-directory: flutter/example
+        working-directory: brainframe_sync_flutter/example
         run: flutter build apk --debug
   # Compiles the Swift. There is no Mac to do it locally.
   ios:
@@ -59,5 +59,5 @@ jobs:
           flutter-version: 3.44.4
           cache: true
       - name: The iOS code compiles
-        working-directory: flutter/example
+        working-directory: brainframe_sync_flutter/example
         run: flutter build ios --simulator --debug

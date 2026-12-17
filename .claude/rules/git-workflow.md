@@ -23,7 +23,7 @@ the change; the human reviews it before it merges.
    markdownlint-cli2
    ```
 
-   For changes under `flutter/`, also run there:
+   For changes under `brainframe_sync_flutter/`, also run there:
 
    ```bash
    dart format lib test example/lib

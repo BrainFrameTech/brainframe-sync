@@ -6,7 +6,7 @@
 // pre-push hook and CI both run this, from the root of the package to measure:
 //
 //   dart run tool/coverage.dart                # brainframe_sync
-//   cd flutter && dart run ../tool/coverage.dart   # brainframe_sync_flutter
+//   cd brainframe_sync_flutter && dart run ../tool/coverage.dart
 //
 // A Flutter package is tested with `flutter test`, anything else with
 // `dart test`.

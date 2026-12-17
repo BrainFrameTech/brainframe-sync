@@ -31,8 +31,8 @@ The threat model and the protocol are both drafts.
 ## Phones
 
 Android and iOS each have their own rules for the local network, which plain
-Dart can't follow. The Flutter plugin in [`flutter/`](flutter/README.md),
-`brainframe_sync_flutter`, handles them.
+Dart can't follow. The Flutter plugin
+[`brainframe_sync_flutter`](brainframe_sync_flutter/README.md) handles them.
 
 ## Try it
 

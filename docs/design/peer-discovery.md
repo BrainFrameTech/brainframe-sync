@@ -135,8 +135,8 @@ Discovery is an interface. Its implementations:
 | `IosDiscovery` | iOS | `brainframe_sync_flutter` |
 
 The phone versions need Flutter to reach Kotlin and Swift, so they live in a
-separate plugin package in `flutter/`. `brainframe_sync` stays pure Dart.
-`createPeerDiscovery()` in the plugin picks the right one.
+separate plugin package in `brainframe_sync_flutter/`. `brainframe_sync` stays
+pure Dart. `createPeerDiscovery()` in the plugin picks the right one.
 
 ```dart
 abstract interface class PeerDiscovery {

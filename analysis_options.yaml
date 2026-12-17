@@ -1,9 +1,9 @@
 include: package:lints/recommended.yaml
 
 analyzer:
-  # The Flutter plugin is analyzed with Flutter's tools; see flutter/.
+  # The Flutter plugin is analyzed with Flutter's tools; see brainframe_sync_flutter/.
   exclude:
-    - flutter/**
+    - brainframe_sync_flutter/**
   language:
     strict-casts: true
     strict-inference: true
