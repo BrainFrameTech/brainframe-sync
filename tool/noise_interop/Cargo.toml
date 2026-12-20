@@ -1,0 +1,16 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# A test partner only, run by tool/noise_interop.dart. Never shipped.
+[package]
+name = "noise_interop"
+version = "0.0.0"
+edition = "2021"
+# snow 0.10.3 needs it. Cargo says so plainly when the toolchain is older.
+rust-version = "1.87"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+snow = "=0.10.3"

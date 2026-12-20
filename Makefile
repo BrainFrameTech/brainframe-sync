@@ -107,6 +107,11 @@ plugin-coverage: _packages ## Run the plugin's tests and check its 90% coverage
 	@$(call need,dart flutter)
 	cd $(PLUGIN) && dart run ../tool/coverage.dart
 
+.PHONY: interop
+interop: _dart-packages ## Run live handshakes against snow, a Noise implementation in Rust
+	@$(call need,dart cargo)
+	dart run tool/noise_interop.dart
+
 ##@ Try it
 
 .PHONY: discover example-apk example-run
@@ -129,7 +134,7 @@ example-run: _packages ## Run the plugin's example app on a phone or emulator (D
 # slow; `flutter clean` in each package removes those too.
 .PHONY: clean
 clean: ## Remove coverage reports and build output
-	rm -rf coverage $(PLUGIN)/coverage $(EXAMPLE)/build
+	rm -rf coverage $(PLUGIN)/coverage $(EXAMPLE)/build tool/noise_interop/target
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 

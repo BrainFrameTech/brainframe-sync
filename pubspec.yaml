@@ -18,6 +18,7 @@ dependencies:
   # Used for its data types only; see lib/src/crdt_types.dart. Keep both ranges
   # compatible with brainframe's, since one app resolves a single version.
   crdt_lf: ^3.5.0
+  cryptography: ^2.9.0
   hlc_dart: ^1.1.0+2
 
 dev_dependencies:
