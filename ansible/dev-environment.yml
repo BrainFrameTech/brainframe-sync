@@ -1,0 +1,365 @@
+---
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# brainframe-sync dev environment (Debian/Ubuntu).
+#
+# Run from the repo root:
+#
+#   make setup
+#
+# or, without make, the command it runs:
+#
+#   ansible-playbook -K -i localhost, ansible/dev-environment.yml
+#
+# -K asks for your sudo password (the package step needs it). The trailing
+# comma in `-i localhost,` makes it an inline host list rather than a file
+# name. Add --check to see what would change without changing anything; in
+# check mode the play fails at the end if anything is missing, so it doubles as
+# an "am I ready?" check (`make setup-check`).
+#
+# The Flutter version comes from .github/workflows/ci.yml, which is the real
+# gate. A library can't pin it in pubspec.yaml the way an app can, since every
+# app using the package would be held to it. Flutter is installed at that
+# version when it is missing. An SDK you already have is never changed: the
+# play stops early if it is another version. To put a new one somewhere other
+# than ~/flutter, pass `-e flutter_dir=DIR` (with make: ARGS="-e
+# flutter_dir=DIR"), and pass it on every run, since the PATH block in
+# ~/.profile follows it.
+#
+# Windows is covered by scripts/install.ps1; macOS is not covered yet.
+
+- name: Dev environment for brainframe-sync
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: auto_silent
+    node_min_major: 20 # markdownlint-cli2 needs Node 20+ (uses the regex /v flag)
+    repo_root: "{{ playbook_dir | dirname }}"
+    home: "{{ lookup('env', 'HOME') }}"
+    local_bin: "{{ home }}/.local/bin"
+    flutter_dir: "{{ home }}/flutter"
+    ci_file: "{{ lookup('file', repo_root + '/.github/workflows/ci.yml') }}"
+    flutter_pin: "{{ ci_file | regex_search('flutter-version: *([0-9.]+)', '\\1') | first }}"
+    dart_pin: "{{ ci_file | regex_search('sdk: *([0-9.]+)', '\\1') | first }}"
+    # The Dart package, the Flutter plugin and its example app each have
+    # their own packages to fetch.
+    package_dirs:
+      - { dir: ".", tool: dart }
+      - { dir: brainframe_sync_flutter, tool: flutter }
+      - { dir: brainframe_sync_flutter/example, tool: flutter }
+    # Check mode cannot evaluate a step whose tool the package step would only
+    # have installed; such steps are skipped and reported in the summary.
+    packages_pending: "{{ ansible_check_mode and packages is defined and packages is changed }}"
+
+  # So steps later in the play find the user-level tools installed earlier in
+  # it, before ~/.profile has been re-read. flutter_dir goes last, so a Flutter
+  # already on PATH wins over it.
+  environment:
+    PATH: "{{ local_bin }}:{{ lookup('env', 'PATH') }}:{{ flutter_dir }}/bin"
+
+  tasks:
+    # ---- 1. system packages ------------------------------------------------
+    - name: Install system packages
+      become: true
+      tags: [packages]
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name:
+          # Base
+          - git
+          - curl
+          - make
+          - unzip
+          # Node and Python tooling (markdownlint-cli2; uv and pre-commit)
+          - nodejs
+          - npm
+          - pipx
+      register: packages
+
+    # uv is not packaged in apt, so it comes from pipx (installed just above)
+    # rather than a curl-piped installer.
+    - name: Install uv
+      ansible.builtin.command: pipx install uv
+      args:
+        creates: "{{ local_bin }}/uv"
+      register: uv
+
+    # ---- 2. preflight ------------------------------------------------------
+    - name: Check ci.yml names the Flutter and Dart versions
+      ansible.builtin.assert:
+        that: flutter_pin is truthy and dart_pin is truthy
+        fail_msg: .github/workflows/ci.yml names no Flutter or Dart version.
+        quiet: true
+
+    - name: Probe the git repository
+      ansible.builtin.command: git rev-parse --path-format=absolute --git-path hooks
+      args:
+        chdir: "{{ repo_root }}"
+      register: hooks_dir
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check this playbook is inside a brainframe-sync checkout
+      ansible.builtin.assert:
+        that: hooks_dir.rc == 0
+        fail_msg: "{{ repo_root }} is not a git checkout — run this from your brainframe-sync clone."
+        quiet: true
+
+    - name: Check the repo config files exist
+      ansible.builtin.stat:
+        path: "{{ repo_root }}/{{ item }}"
+      loop:
+        - .pre-commit-config.yaml
+        - .markdownlint-cli2.jsonc
+      register: config_files
+      failed_when: not config_files.stat.exists
+
+    - name: Probe Node
+      ansible.builtin.command: node --version
+      register: node
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not packages_pending
+
+    - name: Check Node is new enough
+      ansible.builtin.assert:
+        that:
+          - node.rc == 0
+          - node.stdout | regex_replace('^v', '') | split('.') | first | int >= node_min_major
+        fail_msg: >-
+          Need Node {{ node_min_major }}+ (found: {{ node.stdout | default('none', true) }}).
+          This distribution's nodejs package is too old; install a newer Node,
+          e.g. from NodeSource or nvm, then re-run.
+        quiet: true
+      when: not packages_pending
+
+    # ---- 3. Flutter --------------------------------------------------------
+    # The analyze (pre-commit) and coverage (pre-push) hooks need it. Its
+    # bundled Dart runs the Dart package's checks too.
+    - name: Probe Flutter
+      ansible.builtin.shell: command -v flutter # noqa: command-instead-of-shell
+      register: flutter
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # A shallow clone of the one tag: the release tarball is far larger, and
+    # there is none for arm64 Linux. `update: false` leaves alone a repository
+    # that is already at flutter_dir but is not Flutter.
+    - name: Install Flutter
+      ansible.builtin.git:
+        repo: https://github.com/flutter/flutter.git
+        dest: "{{ flutter_dir }}"
+        version: "{{ flutter_pin }}"
+        depth: 1
+        single_branch: true
+        update: false
+      when: flutter.rc != 0
+
+    - name: Work out whether Flutter is still to be installed
+      ansible.builtin.set_fact:
+        flutter_pending: "{{ ansible_check_mode and flutter.rc != 0 }}"
+
+    - name: Locate Flutter and its bundled Dart
+      ansible.builtin.shell: command -v flutter && command -v dart
+      register: flutter_bin
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check Flutter and its bundled Dart are usable
+      ansible.builtin.assert:
+        that: flutter_bin.rc == 0
+        fail_msg: >-
+          flutter and its bundled dart were not both found on PATH or in
+          {{ flutter_dir }}/bin. If {{ flutter_dir }} holds something else, or
+          an incomplete Flutter, move it away or pass -e flutter_dir=DIR, then
+          re-run.
+        quiet: true
+      when: not flutter_pending
+
+    # Another version formats files differently. The first run of a new SDK
+    # downloads its Dart SDK, about 230 MB, and prints the progress before the
+    # JSON.
+    - name: Read the Flutter version
+      ansible.builtin.command: flutter --version --machine
+      register: flutter_version
+      changed_when: false
+      check_mode: false
+      when: not flutter_pending
+
+    - name: Check Flutter and Dart are the pinned versions
+      ansible.builtin.assert:
+        that:
+          - flutter_found == flutter_pin
+          - dart_found == dart_pin
+        fail_msg: >-
+          Found Flutter {{ flutter_found | default('of an unknown version', true) }}
+          with Dart {{ dart_found | default('of an unknown version', true) }}, but
+          .github/workflows/ci.yml pins Flutter {{ flutter_pin }} and Dart
+          {{ dart_pin }}. Switch it, or put the pinned SDK first on PATH, then
+          re-run; this play does not change an SDK you already have.
+        quiet: true
+      when: not flutter_pending
+      vars:
+        flutter_found: >-
+          {{ flutter_version.stdout | regex_findall('"frameworkVersion": *"([^"]+)"') | first | default('') }}
+        dart_found: >-
+          {{ flutter_version.stdout | regex_findall('"dartSdkVersion": *"([0-9.]+)') | first | default('') }}
+
+    # ---- 4. user-level tools -----------------------------------------------
+    - name: Install pre-commit
+      ansible.builtin.command: uv tool install pre-commit
+      args:
+        creates: "{{ local_bin }}/pre-commit"
+      register: precommit
+
+    # npm's default global prefix is /usr/local, which needs root; ~/.local
+    # keeps the install per-user and puts the binary next to uv's.
+    - name: Install markdownlint-cli2
+      ansible.builtin.command: npm install --global markdownlint-cli2
+      args:
+        creates: "{{ local_bin }}/markdownlint-cli2"
+      environment:
+        NPM_CONFIG_PREFIX: "{{ home }}/.local"
+      register: markdownlint
+
+    # The Android SDK is large and is set up through Android Studio, so this
+    # only reports it. Only building the plugin's example app needs it.
+    - name: Probe the Android SDK
+      ansible.builtin.command: flutter config --machine
+      register: android_sdk
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not flutter_pending
+
+    # pubspec.lock is not committed, since this is a library: each app that
+    # uses it resolves its own versions. So these are fetched afresh.
+    - name: Probe the packages
+      ansible.builtin.command: test .dart_tool/package_config.json -nt pubspec.yaml
+      args:
+        chdir: "{{ repo_root }}/{{ item.dir }}"
+      loop: "{{ package_dirs }}"
+      register: package_maps
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Fetch the packages
+      ansible.builtin.command: "{{ item.item.tool }} pub get"
+      args:
+        chdir: "{{ repo_root }}/{{ item.item.dir }}"
+      loop: "{{ package_maps.results }}"
+      loop_control:
+        label: "{{ item.item.dir }}"
+      when: item.rc != 0 and not flutter_pending
+      changed_when: true
+
+    # ---- 5. git ------------------------------------------------------------
+    # pre-commit stage: markdownlint, dart format, dart and flutter analyze.
+    # pre-push stage: the tests and the coverage gate. The hooks dir comes from
+    # git, so it honors core.hooksPath and resolves inside a worktree, where
+    # .git is a file rather than a directory.
+    - name: Probe the git hooks
+      ansible.builtin.command: grep -q pre-commit pre-commit pre-push
+      args:
+        chdir: "{{ hooks_dir.stdout }}"
+      register: hooks
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Install the git pre-commit and pre-push hooks
+      ansible.builtin.command: pre-commit install --hook-type pre-commit --hook-type pre-push
+      args:
+        chdir: "{{ repo_root }}"
+      when: hooks.rc != 0
+      changed_when: true
+
+    # ---- 6. PATH -----------------------------------------------------------
+    - name: Put the user-level tool directories on PATH in ~/.profile
+      ansible.builtin.blockinfile:
+        path: "{{ home }}/.profile"
+        create: true
+        mode: "0644"
+        marker: "# {mark} brainframe-sync dev tools (ansible/dev-environment.yml)"
+        block: |
+          # uv, pre-commit and markdownlint-cli2 live in ~/.local/bin.
+          for d in "{{ path_dirs | join('" "') }}"; do
+            case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+          done
+          export PATH
+      vars:
+        # Flutter only when the one in use is the one in flutter_dir. Testing
+        # where it is, not whether this run installed it, keeps it in the block
+        # on later runs.
+        flutter_here: "{{ flutter_pending or flutter_bin.stdout_lines | first == flutter_dir + '/bin/flutter' }}"
+        path_dirs: "{{ [local_bin] + ([flutter_dir + '/bin'] if flutter_here else []) }}"
+      register: profile
+
+    # bash reads only the first of ~/.bash_profile, ~/.bash_login, ~/.profile,
+    # so either of the first two hides the block above from login shells.
+    - name: Look for login files that shadow ~/.profile
+      ansible.builtin.stat:
+        path: "{{ home }}/{{ item }}"
+      loop:
+        - .bash_profile
+        - .bash_login
+      register: shadowing
+
+    # ---- summary -----------------------------------------------------------
+    - name: Collect what changed
+      ansible.builtin.set_fact:
+        pending: >-
+          {{
+            ([packages | default({}), uv, precommit, markdownlint, profile]
+             | select('changed') | length > 0)
+            or flutter_pending
+            or package_maps.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+            or hooks.rc != 0
+          }}
+        shadowed_by: "{{ shadowing.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+        optional_missing: >-
+          {{
+            ([] if flutter_pending or android_sdk.stdout | default('') is search('"android-sdk": *"[^"]') else
+              ['the Android SDK, for make example-apk: install Android Studio, then run flutter doctor'])
+          }}
+
+    - name: Warn about login files that shadow ~/.profile
+      ansible.builtin.debug:
+        msg: >-
+          {{ shadowed_by | join(' and ') }} exists, so bash login shells skip
+          ~/.profile and will not see the PATH block. Source ~/.profile from it,
+          or copy the block across.
+      when: shadowed_by | length > 0
+
+    - name: Mention the optional tools that are missing
+      ansible.builtin.debug:
+        msg: "{{ ['Optional, not needed for the checks:'] + optional_missing }}"
+      when: optional_missing | length > 0
+
+    - name: Fail the check when the environment is not ready
+      ansible.builtin.fail:
+        msg: >-
+          Not ready: the tasks reported as changed above are what a real run
+          would do.
+          {{ 'Missing packages kept check mode from evaluating Node; re-run the check after installing them.' if packages_pending else '' }}
+          Run without --check to apply.
+      when: ansible_check_mode and pending
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            ['Environment ready. Lint + analyze on commit, tests + coverage gate on push.']
+            + (['Open a new login shell (or run: . ~/.profile) to pick up the PATH change.'] if profile is changed else [])
+            + ['Run every check now:  make check']
+          }}

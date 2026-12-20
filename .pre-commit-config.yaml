@@ -1,4 +1,4 @@
-# Local hooks. One-time setup after cloning:
+# Local hooks. `make setup` installs them, and the tools they need. By hand:
 #   dart pub get
 #   pre-commit install --hook-type pre-commit --hook-type pre-push
 # Needs pre-commit, Node 20+, markdownlint-cli2, Dart and Flutter on PATH. The

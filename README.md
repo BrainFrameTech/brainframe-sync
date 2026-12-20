@@ -44,14 +44,47 @@ dart run example/discover.dart
 
 ## Development
 
-You need Dart 3.12.2, Node 20 or later,
-[pre-commit](https://pre-commit.com) and
-[markdownlint-cli2](https://github.com/DavidAnson/markdownlint-cli2).
+The [`Makefile`](Makefile) is the way in. Run `make` to list its targets.
+
+```bash
+make setup    # install what is missing and wire the git hooks
+make check    # run every check CI runs
+```
+
+`make setup` sets up the machine:
+
+- On Debian or Ubuntu it runs an Ansible playbook,
+  [`ansible/dev-environment.yml`](ansible/dev-environment.yml). Install the
+  two tools it starts from first: `sudo apt install ansible make`.
+- On Windows it runs [`scripts/install.ps1`](scripts/install.ps1), which also
+  installs make. The first time, run the script itself from PowerShell, in the
+  checkout:
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+  ```
+
+  After that, run make from Git Bash.
+
+Either way it installs Node, pre-commit and markdownlint-cli2 if they are
+missing. If you have no Flutter, Linux setup installs the version CI uses, and
+Windows setup says how to. A Flutter you already have is never changed: if it
+is the wrong version, setup stops and says how to switch it. Then it fetches
+the packages and installs the git hooks. On Linux it also adds a block to
+`~/.profile` that puts these tools on your `PATH`. `make setup-check` reports
+what setup would change, and changes nothing.
+
+The Android SDK is optional: only building the plugin's example app needs it
+(`make example-apk`). Android Studio installs it.
+
+macOS isn't covered yet. There, install Flutter 3.44.4, which brings Dart
+3.12.2, then Node 20 or later, [pre-commit](https://pre-commit.com) and
+[markdownlint-cli2](https://github.com/DavidAnson/markdownlint-cli2), then run:
 
 ```bash
 dart pub get
 pre-commit install --hook-type pre-commit --hook-type pre-push
-dart run tool/coverage.dart   # runs the tests and checks coverage
+make check
 ```
 
 Changes reach `main` through a branch and a pull request.
