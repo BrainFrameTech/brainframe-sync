@@ -88,7 +88,9 @@ The membership list already gives every member the others' keys. Wrong engram,
 removed member, unknown caller and random bytes all get the same silence.
 
 Both ends mix the protocol version and ensemble ID into the handshake. They are
-never sent, but if they differ, the handshake fails.
+never sent, but if they differ, the handshake fails. What is mixed in is a fixed
+label, the version as one byte, then the ID with its length. 06 doesn't fix the
+ID's format yet, so the app supplies it as 1 to 64 opaque bytes.
 
 **What remains:**
 
@@ -97,6 +99,7 @@ never sent, but if they differ, the handshake fails.
 - A recorded first message can be replayed, and the peer will answer it. The
   replayer can't read the answer or continue. So a first message never carries
   data, and a caller counts as connected only after its next message arrives.
+  That message is fixed too: an empty one, which is 16 bytes once encrypted.
 - Response time may hint at why a call was refused.
 - An observer sees that two addresses talk, when, and how much.
 
@@ -106,8 +109,14 @@ A discovered address doesn't say *which* member it is, and `IK` needs one key.
 So a caller sends 8 first messages together, each for a different member. The
 peer answers the one it can read.
 
-- There are always 8, with random bytes in unused places, so the number doesn't
-  reveal the size of the ensemble.
+- There are always 8, so the number doesn't reveal the size of the ensemble.
+  An unused place starts with a newly made public key, then random bytes. A
+  real public key never sets the top bit of its last byte, so purely random
+  filler would give the count away. The places are in random order.
+- The answer doesn't say which place it is for. The caller tries it against
+  each member it knocked for.
+- The peer tries every place with every one of its engrams, even after a
+  match, so the time it takes doesn't say which matched.
 - Each is an independent, unmodified Noise handshake.
 - An ensemble with more than 8 other members needs more than one call.
 - All sizes are fixed: 96 bytes for each first message and 48 for the answer. A
@@ -119,10 +128,17 @@ Peers belong to one engram and have their own keys, so a connection does too.
 Two devices that share three engrams open three connections. Combining them
 would need a device-wide identity that links a person's engrams.
 
-Both devices discover each other, so both may call. If two connections join the
-same two peers, they keep the one whose caller has the lower key. A new
-connection never simply replaces an old one: in any-sync it does, so anyone
-holding a stolen key can push the real peer off.
+Both devices discover each other, so both may call, often at the same moment.
+Anytype's two devices did so twice in 14 minutes. Two connections between the
+same two peers are settled like this:
+
+- **While both are new**, before either has carried a sync message, they keep
+  the one whose caller has the lower key. Both ends reach the same choice
+  without asking each other.
+- **Once one has carried a message**, it stays, and any new call between the
+  same two peers is refused. A new connection never replaces a working one: in
+  any-sync it does, so anyone holding a stolen key can push the real peer off.
+  Here, a stolen key can displace a connection only in its first moments.
 
 A peer never calls its own key, and refuses a call from it. It can reach itself
 through its own announcement, or a route that loops back.
@@ -173,6 +189,7 @@ These are starting values, private to each device, so they can change freely.
 | Failed calls from one address | 10 a minute, then refused unread |
 | Outgoing calls in progress | 4 |
 | Wait before calling a failed address again | 30 seconds, doubling to 1 hour |
+| Addresses remembered for each limit kept per address | 256, the oldest dropped first |
 | Proved connections | 32 |
 | Silence before a proved connection is dropped | 90 seconds, with a ping every 30 |
 
@@ -188,6 +205,11 @@ connections, so one slow caller holds up every other.
 **A limit only counts once something enforces it.** any-sync configures a rate
 limit that none of its servers ever turns on. Each limit here gets a test that
 would fail without it.
+
+Three limits are kept for each address: places, failed calls and the wait
+before calling again. Each table remembers at most 256 addresses. Dropping the
+oldest lets an attacker with many addresses start afresh, but such an attacker
+gets past limits per address anyway, and the 16 places still hold.
 
 **What remains:** an attacker with many addresses can fill the 16 places and
 keep real peers out while it continues. Connections already proved are safe.
@@ -252,7 +274,11 @@ the cost of emulation rather than the speed of the real device.
 - A call to or from a peer's own key is refused
 - Sixteen silent callers can't stop a seventeenth from another address once a
   place frees up
-- A second connection between the same two peers doesn't close the first
+- A second connection between the same two peers doesn't close the first once
+  it has carried a message
+- Two peers that call each other at the same moment keep the same connection,
+  close the other without a sync on it, and don't call again in a loop (N119)
+- Each table kept per address stops at 256 addresses
 - The demo connects two devices by hand, including a phone
 
 ## Settled in review

@@ -7,3 +7,4 @@
 - `Announcement`, `CandidateTable` and `LocalNetworkAccessDenied` are public,
   for other implementations of discovery.
 - The Noise handshake for connections, internal until connections exist.
+- The knock, and both ends of a call over any byte stream, also internal.
