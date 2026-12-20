@@ -229,8 +229,13 @@ Our socket shared port 5353 with Android's own mDNS service, and the multicast
 lock was held only while discovery ran. Each emulator also has an `eth0`
 interface of its own, which the filter accepts.
 
-Untested: a real Android phone, the Android 17 permission prompt, macOS and
-iOS. The iOS code is compiled by CI on a Mac, but has not run.
+On a real phone, by hand on 2026-12-20: the example app on a Pixel 11 Pro XL with
+Android 17 and the demo on a Linux desktop saw each other appear and disappear,
+through several stops and starts on each side. The app targeted Android 16, so
+Android did not require the local network permission.
+
+Untested: the Android 17 permission prompt, macOS and iOS. The iOS code is
+compiled by CI on a Mac, but has not run.
 
 ## How we will know it works
 

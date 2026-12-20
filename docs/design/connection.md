@@ -1,0 +1,236 @@
+# Connecting to a peer
+
+- **Status:** agreed on 2026-12-20
+- **Answers for the threat model:** T16, T41, T60 and N99, and part of N108, in
+  brainframe's `docs/p2p-sync/`
+- **Leaves open:** N85 and N96 (joining), N90 (membership conflicts), N97 and
+  N100 (changing keys)
+
+## What it does
+
+Discovery gives us addresses that *might* have a peer. This layer turns an
+address into a private connection to a peer whose identity is proved, or into
+nothing.
+
+It answers two questions: *does the other end hold the key it claims?* and *does
+the app want to talk to that key?* It carries messages but doesn't know what
+they mean. Sync messages get their own note.
+
+## The problem that shapes the design
+
+A device has one port for all its engrams, and discovery hides who it is. So
+when two devices connect, neither knows who the other is or which engram the
+connection is for. Whoever says so first may be telling a stranger.
+
+## Decisions
+
+### 1. Never invent cryptography
+
+| Layer | Where it comes from |
+| --- | --- |
+| Primitives: key exchange, encryption, hashing | A library, always |
+| Handshake design: how they combine | Noise, a published protocol, always |
+| Handshake code | Ours, because no existing package fits (decision 3) |
+| Who is allowed in, limits, timeouts | Ours |
+
+### 2. Use Noise, not TLS
+
+Noise is a published set of handshakes built from a few standard primitives.
+WireGuard and WhatsApp use it.
+
+TLS was the first choice, because Dart includes it. It failed in tests with
+Dart's own TLS sockets:
+
+- A server refuses any client certificate it wasn't told to trust beforehand,
+  and offers no way to check the key ourselves.
+- It refused Ed25519 certificates completely.
+- Dart offers no value that identifies a TLS session, so an identity check done
+  inside the connection can't be tied to it. N99 requires that.
+- Certificates have expiry dates, and a Raspberry Pi may not know the time.
+
+### 3. Write the handshake on top of `cryptography`
+
+The [`cryptography`](https://pub.dev/packages/cryptography) package (Apache-2.0)
+supplies the primitives in plain Dart, so it also runs on a headless peer.
+BrainFrame has no cryptography package yet, so this may settle its choice too.
+
+| Noise package | Why not |
+| --- | --- |
+| `noise_protocol` 0.1.1 | From 2020; its README says it fails its acceptance tests |
+| `noise_protocol_framework` 1.2.0 | Lacks the pattern we need; almost no tests |
+| `tom_secure_link` 0.2.1 | Its own variant of Noise, with no published test vectors |
+| `dart_libp2p` 4.12.2 | Lacks the pattern we need; brings a whole network stack |
+
+Our code must pass the published Noise test vectors, and complete a handshake
+with an established implementation in another language, before anything uses it.
+
+### 4. The caller must already know the other peer's key
+
+Noise offers several patterns. They differ in who reveals themselves first:
+
+| Pattern | What a stranger can learn |
+| --- | --- |
+| `XX`: neither knows the other | Connecting is enough to be told the peer's key |
+| `XK`: caller knows the key, and answers last | Nothing, but a removed member can confirm who is at an address |
+| **`IK`: caller knows the key, and identifies itself at once** | Nothing, and neither can a removed member |
+
+We use `IK`, in full `Noise_IK_25519_ChaChaPoly_SHA256`:
+
+1. The caller sends its own key, encrypted so only the intended peer can read
+   it.
+2. The peer decrypts it and asks the app about that key. If it is welcome, the
+   peer answers. Otherwise it closes the connection without a word.
+
+The membership list already gives every member the others' keys. Wrong engram,
+removed member, unknown caller and random bytes all get the same silence.
+
+Both ends mix the protocol version and ensemble ID into the handshake. They are
+never sent, but if they differ, the handshake fails.
+
+**What remains:**
+
+- If a peer's private key is stolen, recordings of old calls *to* it reveal who
+  called. They don't reveal what was said.
+- A recorded first message can be replayed, and the peer will answer it. The
+  replayer can't read the answer or continue. So a first message never carries
+  data, and a caller counts as connected only after its next message arrives.
+- Response time may hint at why a call was refused.
+- An observer sees that two addresses talk, when, and how much.
+
+### 5. Knock for several members at once
+
+A discovered address doesn't say *which* member it is, and `IK` needs one key.
+So a caller sends 8 first messages together, each for a different member. The
+peer answers the one it can read.
+
+- There are always 8, with random bytes in unused places, so the number doesn't
+  reveal the size of the ensemble.
+- Each is an independent, unmodified Noise handshake.
+- An ensemble with more than 8 other members needs more than one call.
+- All sizes are fixed: 96 bytes for each first message and 48 for the answer. A
+  stranger never gets to state a length.
+
+### 6. One connection for each engram
+
+Peers belong to one engram and have their own keys, so a connection does too.
+Two devices that share three engrams open three connections. Combining them
+would need a device-wide identity that links a person's engrams.
+
+Both devices discover each other, so both may call. If two connections join the
+same two peers, they keep the one whose caller has the lower key.
+
+### 7. Separate keys for signing and connecting
+
+A peer's signing key (Ed25519) proves it wrote a record. Its connection key
+(X25519) proves it is on the line. Using one key for both is possible but
+fragile, and N98 asks for separate ones.
+
+So a membership record needs **both public keys**. Protocol draft 06 lists one.
+Encrypting the engram's key to a member may need a third, which belongs to the
+encryption design (#66).
+
+An invitation has the same gap. It gives the joiner a *fingerprint* of the other
+peer's key, but calling needs the key itself. An X25519 key is 32 bytes, as
+short as a typical fingerprint, so the QR code can simply hold the key.
+
+### 8. The app decides who is welcome
+
+```dart
+/// What the app says about a key that has proved itself.
+enum Standing { member, invited, stranger }
+
+abstract interface class ConnectionPolicy {
+  Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key);
+}
+```
+
+- `invited` is for someone who may only accept an invitation. The connection
+  reports it, and the sync layer must limit what is sent.
+- When the app removes a member, it tells this layer, which closes that member's
+  connections at once.
+- A forged discovery goodbye never closes a connection.
+
+### 9. Limit everything
+
+These are starting values, private to each device, so they can change freely.
+
+| Limit | Starting value |
+| --- | --- |
+| Incoming connections not yet proved | 16, and 4 from one address |
+| Handshakes being computed | 1 at a time |
+| Time to finish a handshake | 10 seconds |
+| Failed calls from one address | 10 a minute, then refused unread |
+| Outgoing calls in progress | 4 |
+| Wait before calling a failed address again | 30 seconds, doubling to 1 hour |
+| Proved connections | 32 |
+| Silence before a proved connection is dropped | 90 seconds, with a ping every 30 |
+
+The largest message on the wire is part of the protocol instead: 65,535 bytes,
+the Noise maximum, after a 2-byte length. Larger things are sent in pieces. A
+receiver that falls behind stops reading, so data never piles up in memory.
+
+**What remains:** an attacker with many addresses can fill the 16 places and
+keep real peers out while it continues. Connections already proved are safe.
+
+### 10. Known addresses
+
+A hosted peer is called at an address the app supplies, which may be public.
+The app says where each address came from:
+
+- **Entered by a person:** any address is allowed.
+- **Learned from another peer:** a hosted peer refuses private and loopback
+  addresses, so nobody can aim it at its data center's internal services.
+
+It runs over plain TCP. Networks that only allow web traffic will need something
+more, such as WebSockets, which can carry the same Noise messages later.
+
+## Speed
+
+Measured on 2026-12-20 with `cryptography` 2.9.0, compiled, on one core. Each
+figure is the median of five runs. The Pi was idle; the desktop was busy with
+other work, so its figures are rough.
+
+| Operation | Raspberry Pi 4 | Desktop (Ryzen 9950X3D) |
+| --- | --- | --- |
+| One key exchange (X25519) | 2.06 ms | about 0.34 ms |
+| Checking a signature (Ed25519) | 8.06 ms | about 1.3 ms |
+| ChaCha20-Poly1305 | 7.35 MB/s | about 66 MB/s |
+| AES-256-GCM | 3.96 MB/s | about 23 MB/s |
+
+The test used 9 MB of memory on the Pi.
+
+- **ChaCha20-Poly1305 is the right cipher.** It is nearly twice as fast as AES
+  on the Pi 4.
+- **Refusing a stranger** costs 8 key exchanges for each engram: about 16 ms on
+  a Pi 4, or 80 ms with five engrams. A dozen such calls a second would keep one
+  core busy, so decision 9 limits failed calls from each address.
+- **Big files are slow but usable.** Encrypting 100 MB for the connection takes
+  a Pi 4 about 14 seconds. A faster library could replace this one later without
+  changing what is sent.
+
+**A Pi Zero 2 W is not measured.** An emulated one took 3.02 ms for a key
+exchange and managed 1.79 MB/s with ChaCha20-Poly1305 and 2.84 MB/s with AES. It
+ranks the ciphers the other way round from the Pi 4, which suggests these show
+the cost of emulation rather than the speed of the real device.
+
+## How we will know it works
+
+- The published Noise test vectors, and a handshake with another implementation
+- Every refusal looks the same on the wire: wrong engram, removed member,
+  stranger, random bytes
+- A replayed, reordered or altered message ends the connection
+- A test for each limit, including a caller that connects and says nothing
+- A removed member's open connection closes
+- The demo connects two devices by hand, including a phone
+
+## Settled in review
+
+1. **`IK` is the handshake.** Strangers and removed members learn nothing. In
+   exchange, a stolen private key exposes who called that peer in the past.
+2. **Signing and connection keys are separate.** The membership record in 06
+   needs a field for each. This still has to be recorded in brainframe.
+3. **Each engram gets its own connection.** An observer may guess how many
+   engrams two devices share, but nothing links a person's engrams.
+4. **Quantum-resistant key exchange waits.** Someone recording traffic today
+   might decrypt it decades from now. Standard Noise has no settled answer yet,
+   and the version number lets us add one later.
