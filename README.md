@@ -74,8 +74,14 @@ the packages and installs the git hooks. On Linux it also adds a block to
 `~/.profile` that puts these tools on your `PATH`. `make setup-check` reports
 what setup would change, and changes nothing.
 
-The Android SDK is optional: only building the plugin's example app needs it
-(`make example-apk`). Android Studio installs it.
+Two tools are optional, and setup only reports them:
+
+- Rust 1.87 or later runs `make interop`, which checks our handshake against
+  [snow](https://github.com/mcginty/snow), another Noise implementation. Some
+  distributions package an older one; [rustup](https://rustup.rs) has the
+  current one.
+- The Android SDK builds the plugin's example app (`make example-apk`).
+  Android Studio installs it.
 
 macOS isn't covered yet. There, install Flutter 3.44.4, which brings Dart
 3.12.2, then Node 20 or later, [pre-commit](https://pre-commit.com) and

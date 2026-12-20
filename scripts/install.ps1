@@ -10,8 +10,8 @@
     The Windows counterpart to the Debian/Ubuntu playbook,
     ansible/dev-environment.yml. `make setup` runs whichever fits, so both
     keep the same tool checks and the same exit contract. What winget can
-    install quickly (Node, uv, make) it installs; Flutter and the Android SDK it
-    checks, and says how to set up:
+    install quickly (Node, uv, make) it installs; Flutter, Rust and the Android
+    SDK it checks, and says how to set up:
 
         scripts\install.ps1            set up the environment (install missing
                                        tooling, fetch packages, wire git hooks)
@@ -332,8 +332,28 @@ else {
     Add-Problem
 }
 
-# ---- 8. the Android SDK (optional) ---------------------------------------
-# It builds the plugin's example app (`make example-apk`).
+# ---- 8. optional tools ---------------------------------------------------
+# Neither is needed for the checks, so each is a warning.
+#
+# Rust runs the partner in `make interop`; snow, the partner, needs 1.87 or
+# later. On Windows it links with the Visual Studio C++ build tools, which
+# rustup offers to install.
+$toml = Get-Content -LiteralPath 'tool\noise_interop\Cargo.toml' -Raw
+$RustMin = [regex]::Match($toml, 'rust-version = "([0-9.]+)"').Groups[1].Value
+$rustVer = ''
+if (Test-Cmd rustc) {
+    $rustVer = [regex]::Match([string](rustc --version 2>$null), '[0-9]+\.[0-9]+\.[0-9]+').Value
+}
+if ($rustVer -and [version]$rustVer -ge [version]$RustMin) {
+    Write-Ok "Rust $rustVer (for make interop)"
+}
+else {
+    if (-not $rustVer) { $rustVer = 'none' }
+    Write-Warn "Rust $RustMin or later not found (found: $rustVer): only make interop needs it."
+    Write-Hint 'winget install --id Rustlang.Rustup -e   then follow its prompts for the C++ build tools'
+}
+
+# The Android SDK builds the plugin's example app (`make example-apk`).
 $androidSdk = ''
 if ($FlutterOk) {
     $flutterConfig = (flutter config --machine 2>$null) -join "`n"

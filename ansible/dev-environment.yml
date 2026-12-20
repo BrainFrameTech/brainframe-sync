@@ -45,12 +45,18 @@
     ci_file: "{{ lookup('file', repo_root + '/.github/workflows/ci.yml') }}"
     flutter_pin: "{{ ci_file | regex_search('flutter-version: *([0-9.]+)', '\\1') | first }}"
     dart_pin: "{{ ci_file | regex_search('sdk: *([0-9.]+)', '\\1') | first }}"
+    # Rust for make interop: what snow needs, and what is installed.
+    rust_min: "{{ lookup('file', repo_root + '/tool/noise_interop/Cargo.toml') | regex_search('rust-version = \"([0-9.]+)\"', '\\1') | first }}"
+    rust_found: "{{ rustc.stdout | default('') | regex_search('[0-9]+\\.[0-9]+\\.[0-9]+') | default('', true) }}"
     # The Dart package, the Flutter plugin and its example app each have
     # their own packages to fetch.
     package_dirs:
       - { dir: ".", tool: dart }
       - { dir: brainframe_sync_flutter, tool: flutter }
       - { dir: brainframe_sync_flutter/example, tool: flutter }
+    # Check mode skips the fetch rather than reporting it as a change, so
+    # the summary names these itself.
+    unfetched: "{{ package_maps.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.dir') | list }}"
     # Check mode cannot evaluate a step whose tool the package step would only
     # have installed; such steps are skipped and reported in the summary.
     packages_pending: "{{ ansible_check_mode and packages is defined and packages is changed }}"
@@ -231,6 +237,16 @@
         NPM_CONFIG_PREFIX: "{{ home }}/.local"
       register: markdownlint
 
+    # Only `make interop` needs Rust, so this reports rather than installs.
+    # snow, its partner there, needs Rust 1.87, which is newer than some
+    # distributions package.
+    - name: Probe Rust
+      ansible.builtin.command: rustc --version
+      register: rustc
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     # The Android SDK is large and is set up through Android Studio, so this
     # only reports it. Only building the plugin's example app needs it.
     - name: Probe the Android SDK
@@ -323,13 +339,16 @@
             ([packages | default({}), uv, precommit, markdownlint, profile]
              | select('changed') | length > 0)
             or flutter_pending
-            or package_maps.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+            or unfetched | length > 0
             or hooks.rc != 0
           }}
         shadowed_by: "{{ shadowing.results | selectattr('stat.exists') | map(attribute='item') | list }}"
         optional_missing: >-
           {{
-            ([] if flutter_pending or android_sdk.stdout | default('') is search('"android-sdk": *"[^"]') else
+            ([] if rustc.rc == 0 and rust_found is version(rust_min, '>=') else
+              ['Rust ' + rust_min + ' or later, for make interop (found: ' + (rust_found or 'none') + '):'
+               + ' sudo apt install cargo if your release packages that, otherwise https://rustup.rs'])
+            + ([] if flutter_pending or android_sdk.stdout | default('') is search('"android-sdk": *"[^"]') else
               ['the Android SDK, for make example-apk: install Android Studio, then run flutter doctor'])
           }}
 
@@ -351,6 +370,7 @@
         msg: >-
           Not ready: the tasks reported as changed above are what a real run
           would do.
+          {{ ('The packages are not fetched in: ' + unfetched | join(', ') + '.') if unfetched else '' }}
           {{ 'Missing packages kept check mode from evaluating Node; re-run the check after installing them.' if packages_pending else '' }}
           Run without --check to apply.
       when: ansible_check_mode and pending

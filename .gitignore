@@ -8,6 +8,9 @@
 # A library package: each app that uses it resolves its own versions.
 pubspec.lock
 
+# The Rust test partner in tool/noise_interop.
+/tool/noise_interop/target/
+
 # Written by tool/coverage.dart while it runs.
 /test/all_files_test.dart
 

@@ -63,6 +63,9 @@ BrainFrame has no cryptography package yet, so this may settle its choice too.
 
 Our code must pass the published Noise test vectors, and complete a handshake
 with an established implementation in another language, before anything uses it.
+The tests check the vectors from two implementations, cacophony and snow.
+`make interop` runs live handshakes against snow, which is written in Rust, with
+`tool/noise_interop.dart`.
 
 ### 4. The caller must already know the other peer's key
 
@@ -117,7 +120,12 @@ Two devices that share three engrams open three connections. Combining them
 would need a device-wide identity that links a person's engrams.
 
 Both devices discover each other, so both may call. If two connections join the
-same two peers, they keep the one whose caller has the lower key.
+same two peers, they keep the one whose caller has the lower key. A new
+connection never simply replaces an old one: in any-sync it does, so anyone
+holding a stolen key can push the real peer off.
+
+A peer never calls its own key, and refuses a call from it. It can reach itself
+through its own announcement, or a route that loops back.
 
 ### 7. Separate keys for signing and connecting
 
@@ -125,13 +133,16 @@ A peer's signing key (Ed25519) proves it wrote a record. Its connection key
 (X25519) proves it is on the line. Using one key for both is possible but
 fragile, and N98 asks for separate ones.
 
-So a membership record needs **both public keys**. Protocol draft 06 lists one.
-Encrypting the engram's key to a member may need a third, which belongs to the
-encryption design (#66).
+So a membership record needs **both public keys**. Protocol draft 06
+lists both. Encrypting the engram's key to a member may need a third, which
+belongs to the encryption design (#66).
 
-An invitation has the same gap. It gives the joiner a *fingerprint* of the other
-peer's key, but calling needs the key itself. An X25519 key is 32 bytes, as
-short as a typical fingerprint, so the QR code can simply hold the key.
+Joining has the same gap. The keepers exchange key *fingerprints*, but calling
+needs the key itself. An X25519 key is 32 bytes, as short as a typical
+fingerprint, so the QR code can simply hold it. It must be the key of the peer
+the joiner will call, which may be a blind peer rather than the one that sent
+the invitation. That peer recognizes the joiner by its connection key, so the
+invitation holds that key.
 
 ### 8. The app decides who is welcome
 
@@ -169,6 +180,15 @@ The largest message on the wire is part of the protocol instead: 65,535 bytes,
 the Noise maximum, after a 2-byte length. Larger things are sent in pieces. A
 receiver that falls behind stops reading, so data never piles up in memory.
 
+**Order matters.** A caller first gets one of the 16 places, and its 10 seconds
+start then. Only after that does it wait for the one handshake being computed.
+Syncthing computes its handshakes one at a time inside the loop that accepts
+connections, so one slow caller holds up every other.
+
+**A limit only counts once something enforces it.** any-sync configures a rate
+limit that none of its servers ever turns on. Each limit here gets a test that
+would fail without it.
+
 **What remains:** an attacker with many addresses can fill the 16 places and
 keep real peers out while it continues. Connections already proved are safe.
 
@@ -178,8 +198,16 @@ A hosted peer is called at an address the app supplies, which may be public.
 The app says where each address came from:
 
 - **Entered by a person:** any address is allowed.
-- **Learned from another peer:** a hosted peer refuses private and loopback
-  addresses, so nobody can aim it at its data center's internal services.
+- **Learned from anywhere else:** a hosted peer refuses private and loopback
+  addresses, so nobody can aim it at its data center's internal services. That
+  covers other peers, and any relay or lookup service added later. Syncthing
+  calls whatever address its relay names.
+- **Names are looked up first, then checked.** A host name passes the rule only
+  if the address it gives does. Syncthing's discovery server lets names through
+  unchecked.
+- **Nothing from discovery is ever looked up.** Discovery uses the address a
+  packet came from, never one it claims, so a stranger's packet can't make a
+  peer send a DNS query.
 
 It runs over plain TCP. Networks that only allow web traffic will need something
 more, such as WebSockets, which can carry the same Noise messages later.
@@ -221,6 +249,10 @@ the cost of emulation rather than the speed of the real device.
 - A replayed, reordered or altered message ends the connection
 - A test for each limit, including a caller that connects and says nothing
 - A removed member's open connection closes
+- A call to or from a peer's own key is refused
+- Sixteen silent callers can't stop a seventeenth from another address once a
+  place frees up
+- A second connection between the same two peers doesn't close the first
 - The demo connects two devices by hand, including a phone
 
 ## Settled in review
@@ -228,7 +260,7 @@ the cost of emulation rather than the speed of the real device.
 1. **`IK` is the handshake.** Strangers and removed members learn nothing. In
    exchange, a stolen private key exposes who called that peer in the past.
 2. **Signing and connection keys are separate.** The membership record in 06
-   needs a field for each. This still has to be recorded in brainframe.
+   has a field for each.
 3. **Each engram gets its own connection.** An observer may guess how many
    engrams two devices share, but nothing links a person's engrams.
 4. **Quantum-resistant key exchange waits.** Someone recording traffic today
