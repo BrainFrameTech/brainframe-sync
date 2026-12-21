@@ -4,10 +4,10 @@
 
 /// The first step of a call: a fixed-size knock for several members at once.
 ///
-/// A discovered address doesn't say which member is there, and the handshake
-/// needs one key. So a caller sends [knockSlots] first messages together, each
-/// for a different member, and the peer answers the one it can read
-/// (docs/design/connection.md, decision 5).
+/// A discovered address doesn't say which member is there, or of which engram,
+/// and the handshake needs one key. So a caller sends [knockSlots] first
+/// messages together, each for a different member, of any of its engrams, and
+/// the peer answers one it can read (docs/design/connection.md, decision 5).
 library;
 
 import 'dart:convert';
@@ -51,37 +51,52 @@ Uint8List prologueFor(EnsembleId ensemble) => Uint8List.fromList([
   ...ensemble.bytes,
 ]);
 
+/// A member a knock is for: [remote], in [ensemble], called as [local], this
+/// device's key for that ensemble.
+typedef KnockTarget = ({
+  EnsembleId ensemble,
+  ConnectionKeyPair local,
+  ConnectionKey remote,
+});
+
+/// The member that answered a knock, and the conversation with it.
+typedef KnockAnswer = ({
+  EnsembleId ensemble,
+  ConnectionKeyPair local,
+  ConnectionKey remote,
+  NoiseSession session,
+});
+
 /// A caller's knock, waiting for an answer.
 final class Knock {
   Knock._(this._calls, this.message);
 
-  /// Builds a knock from [local] to the [members] of [ensemble].
+  /// Builds a knock for the [targets], which may be in different ensembles.
   ///
-  /// [local]'s own key is left out, since a peer never calls itself, and so
-  /// are repeats. Throws an [ArgumentError] if no member is left, or more than
-  /// [knockSlots]: a larger ensemble needs more than one call.
-  static Future<Knock> start({
-    required ConnectionKeyPair local,
-    required EnsembleId ensemble,
-    required Iterable<ConnectionKey> members,
-  }) async {
-    final targets = {...members}..remove(local.publicKey);
-    if (targets.isEmpty || targets.length > knockSlots) {
+  /// A target whose remote key is its own local one is left out, since a peer
+  /// never calls itself, and so are repeats. Throws an [ArgumentError] if no
+  /// target is left, or more than [knockSlots]: more need more than one call.
+  static Future<Knock> start(Iterable<KnockTarget> targets) async {
+    final chosen = <(EnsembleId, ConnectionKey), KnockTarget>{
+      for (final target in targets)
+        if (target.remote != target.local.publicKey)
+          (target.ensemble, target.remote): target,
+    };
+    if (chosen.isEmpty || chosen.length > knockSlots) {
       throw ArgumentError.value(
-        targets.length,
-        'members',
+        chosen.length,
+        'targets',
         'must name from 1 to $knockSlots peers other than local',
       );
     }
-    final prologue = prologueFor(ensemble);
     final calls = [
-      for (final remote in targets)
+      for (final target in chosen.values)
         (
-          remote: remote,
+          target: target,
           call: await IkInitiator.start(
-            local: local,
-            remote: remote,
-            prologue: prologue,
+            local: target.local,
+            remote: target.remote,
+            prologue: prologueFor(target.ensemble),
           ),
         ),
     ];
@@ -92,7 +107,7 @@ final class Knock {
     return Knock._(calls, Uint8List.fromList([for (final s in slots) ...s]));
   }
 
-  final List<({ConnectionKey remote, IkInitiator call})> _calls;
+  final List<({KnockTarget target, IkInitiator call})> _calls;
   var _finished = false;
 
   /// The knock, [knockLength] bytes, to send to the other peer.
@@ -102,15 +117,18 @@ final class Knock {
   /// tried against each one.
   ///
   /// Can be called once. Throws a [NoiseException] if no member sent it.
-  Future<({ConnectionKey remote, NoiseSession session})> finish(
-    Uint8List answer,
-  ) async {
+  Future<KnockAnswer> finish(Uint8List answer) async {
     if (_finished) throw StateError('This knock is already finished.');
     _finished = true;
-    for (final (:remote, :call) in _calls) {
+    for (final (:target, :call) in _calls) {
       try {
         final (:session, payload: _) = await call.finish(answer);
-        return (remote: remote, session: session);
+        return (
+          ensemble: target.ensemble,
+          local: target.local,
+          remote: target.remote,
+          session: session,
+        );
       } on NoiseException {
         continue;
       }
@@ -131,11 +149,12 @@ typedef KnockMatch = ({
 
 /// Reads a [knock] with each of the device's [engrams].
 ///
-/// Returns the first match, or null if none can read it: a stranger's knock,
-/// one meant for another peer, one from this device's own key, or random
-/// bytes. Every slot is tried with every engram either way, so the time taken
-/// doesn't say which.
-Future<KnockMatch?> readKnock(
+/// Returns every match, in the order of [engrams] and then of the slots. A
+/// knock may hold slots for several of them. The list is empty if none can
+/// read it: a stranger's knock, one meant for another peer, one from this
+/// device's own key, or random bytes. Every slot is tried with every engram
+/// either way, so the time taken doesn't say which.
+Future<List<KnockMatch>> readKnock(
   Uint8List knock,
   Iterable<LocalEngram> engrams,
 ) async {
@@ -146,7 +165,7 @@ Future<KnockMatch?> readKnock(
       'must be $knockLength bytes long',
     );
   }
-  KnockMatch? found;
+  final found = <KnockMatch>[];
   for (final (:ensemble, :key) in engrams) {
     final prologue = prologueFor(ensemble);
     for (var at = 0; at < knockLength; at += knockSlotLength) {
@@ -156,7 +175,7 @@ Future<KnockMatch?> readKnock(
           prologue: prologue,
           message: Uint8List.sublistView(knock, at, at + knockSlotLength),
         );
-        found ??= (ensemble: ensemble, local: key, call: call);
+        found.add((ensemble: ensemble, local: key, call: call));
       } on NoiseException {
         continue;
       }

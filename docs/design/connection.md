@@ -105,9 +105,9 @@ ID's format yet, so the app supplies it as 1 to 64 opaque bytes.
 
 ### 5. Knock for several members at once
 
-A discovered address doesn't say *which* member it is, and `IK` needs one key.
-So a caller sends 8 first messages together, each for a different member. The
-peer answers the one it can read.
+A discovered address doesn't say *which* member it is, or of which engram, and
+`IK` needs one key. So a caller sends 8 first messages together, each for a
+different member, of any of its engrams. The peer answers one it can read.
 
 - There are always 8, so the number doesn't reveal the size of the ensemble.
   An unused place starts with a newly made public key, then random bytes. A
@@ -117,10 +117,20 @@ peer answers the one it can read.
   each member it knocked for.
 - The peer tries every place with every one of its engrams, even after a
   match, so the time it takes doesn't say which matched.
-- Each is an independent, unmodified Noise handshake.
-- An ensemble with more than 8 other members needs more than one call.
+- Each is an independent, unmodified Noise handshake, with its engram's own
+  keys and prologue, so one knock can mix engrams.
+- If the peer can read several, it asks the app about each in turn and answers
+  the first whose caller isn't a stranger. So a caller removed from one engram
+  still reaches another.
+- More than 8 members, counted across the engrams, need more than one call.
+- A peer in two of the caller's engrams learns that the caller's two keys are
+  on one device, which the shared address already suggests. Nobody else does.
 - All sizes are fixed: 96 bytes for each first message and 48 for the answer. A
   stranger never gets to state a length.
+
+Mixing matters because a knock no one can read counts as a failed call
+(decision 9). With one engram per knock, a neighbour with 12 engrams, sharing
+one with us, would fail 11 times each time it found us.
 
 ### 6. One connection for each engram
 
@@ -139,6 +149,9 @@ same two peers are settled like this:
   same two peers is refused. A new connection never replaces a working one: in
   any-sync it does, so anyone holding a stolen key can push the real peer off.
   Here, a stolen key can displace a connection only in its first moments.
+
+A knock is answered for one engram only. A caller that shares more engrams
+with that device knocks again for the rest, leaving out the ones now connected.
 
 A peer never calls its own key, and refuses a call from it. It can reach itself
 through its own announcement, or a route that loops back.
@@ -186,9 +199,10 @@ These are starting values, private to each device, so they can change freely.
 | Incoming connections not yet proved | 16, and 4 from one address |
 | Handshakes being computed | 1 at a time |
 | Time to finish a handshake | 10 seconds |
-| Failed calls from one address | 10 a minute, then refused unread |
+| Failed calls from one address | 30 a minute, then refused unread |
 | Outgoing calls in progress | 4 |
 | Wait before calling a failed address again | 30 seconds, doubling to 1 hour |
+| Members in one knock | 8, from any of the caller's engrams |
 | Addresses remembered for each limit kept per address | 256, the oldest dropped first |
 | Proved connections | 32 |
 | Silence before a proved connection is dropped | 90 seconds, with a ping every 30 |
@@ -201,6 +215,23 @@ receiver that falls behind stops reading, so data never piles up in memory.
 start then. Only after that does it wait for the one handshake being computed.
 Syncthing computes its handshakes one at a time inside the loop that accepts
 connections, so one slow caller holds up every other.
+
+Only the computing takes turns. Reading the knock and waiting for the proof
+don't, so a caller that sends nothing holds up nobody. If the app never answers
+about a caller, the turn passes on when that caller's 10 seconds end.
+
+Calls refused unread, because a limit is full, don't count as failures. Every
+other call that ends unproved does: a stranger, random bytes, a hang-up or a
+caller that runs out of time.
+
+Honest calls fail too, since a caller can't tell which of its engrams a device
+holds. A round of calls to one address needs one knock for every 8 members,
+counted across the caller's engrams, and all but the answered ones fail. The
+wait before calling again applies to the whole round. A device with 12 engrams
+of 3 other members each needs 5 knocks; one with 12 engrams of 8 needs 12, or
+24 a minute at the first wait of 30 seconds. So the limit is 30. At 30 a
+minute, refusing an address with five engrams costs a Pi 4 about 2.4 seconds a
+minute, or 4% of one core.
 
 **A limit only counts once something enforces it.** any-sync configures a rate
 limit that none of its servers ever turns on. Each limit here gets a test that
@@ -234,6 +265,10 @@ The app says where each address came from:
 It runs over plain TCP. Networks that only allow web traffic will need something
 more, such as WebSockets, which can carry the same Noise messages later.
 
+The listener takes its port as a parameter. By default the system chooses a
+free one, which N117 asks for. A hosted peer needs one that stays the same, so
+whoever announces the port decides.
+
 ## Speed
 
 Measured on 2026-12-20 with `cryptography` 2.9.0, compiled, on one core. Each
@@ -253,7 +288,8 @@ The test used 9 MB of memory on the Pi.
   on the Pi 4.
 - **Refusing a stranger** costs 8 key exchanges for each engram: about 16 ms on
   a Pi 4, or 80 ms with five engrams. A dozen such calls a second would keep one
-  core busy, so decision 9 limits failed calls from each address.
+  core busy, so decision 9 limits failed calls from each address to 30 a
+  minute, and lets only one be computed at a time.
 - **Big files are slow but usable.** Encrypting 100 MB for the connection takes
   a Pi 4 about 14 seconds. A faster library could replace this one later without
   changing what is sent.
@@ -272,6 +308,8 @@ the cost of emulation rather than the speed of the real device.
 - A test for each limit, including a caller that connects and says nothing
 - A removed member's open connection closes
 - A call to or from a peer's own key is refused
+- A knock that mixes engrams is answered for one the caller belongs to, even if
+  it was removed from another
 - Sixteen silent callers can't stop a seventeenth from another address once a
   place frees up
 - A second connection between the same two peers doesn't close the first once
