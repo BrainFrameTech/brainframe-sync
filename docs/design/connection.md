@@ -152,6 +152,10 @@ same two peers are settled like this:
 
 A knock is answered for one engram only. A caller that shares more engrams
 with that device knocks again for the rest, leaving out the ones now connected.
+The answering side also skips an engram already connected to that caller, as
+it skips a stranger. Otherwise a knock that crosses a fresh connection, made the
+other way a moment before, would be answered for that engram, closed as a
+duplicate, and the engrams still missing would wait for the next round.
 
 A peer never calls its own key, and refuses a call from it. It can reach itself
 through its own announcement, or a route that loops back.
@@ -172,6 +176,11 @@ fingerprint, so the QR code can simply hold it. It must be the key of the peer
 the joiner will call, which may be a blind peer rather than the one that sent
 the invitation. That peer recognizes the joiner by its connection key, so the
 invitation holds that key.
+
+A connection key can't simply be replaced. The record holding a new one arrives
+by syncing that engram, which needs a connection, and the other peers still
+hold only the old key. An engram with two members would be cut off for good.
+How a connection key changes is open (N120).
 
 ### 8. The app decides who is welcome
 
@@ -206,6 +215,7 @@ These are starting values, private to each device, so they can change freely.
 | Addresses remembered for each limit kept per address | 256, the oldest dropped first |
 | Proved connections | 32 |
 | Silence before a proved connection is dropped | 90 seconds, with a ping every 30 |
+| Time without a sync message before a connection gives up its place | 5 minutes |
 
 The largest message on the wire is part of the protocol instead: 65,535 bytes,
 the Noise maximum, after a 2-byte length. Larger things are sent in pieces. A
@@ -244,6 +254,20 @@ gets past limits per address anyway, and the 16 places still hold.
 
 **What remains:** an attacker with many addresses can fill the 16 places and
 keep real peers out while it continues. Connections already proved are safe.
+
+**The 32 places take turns.** Each engram needs its own connection, so two
+devices that keep everything, such as a laptop and a phone with 40 engrams,
+can't connect them all at once. Pings mean a live connection is never silent,
+so without a rule the first 32 would keep their places for good and 8 engrams
+would never sync. So when all 32 are taken and a new connection is ready to
+start, the one that has gone longest without a sync message gives up its place,
+if that is over 5 minutes. Pings don't count as sync messages. Otherwise the
+new one is refused, and its caller tries again on its next round. Each device
+applies this to its own places.
+
+A change in an engram without a place waits for its turn: with 40 engrams
+between two devices, at most a few rounds. What remains: if more than 32 engrams
+sync without pause, the rest wait until one goes quiet.
 
 ### 10. Known addresses
 
@@ -290,6 +314,10 @@ The test used 9 MB of memory on the Pi.
   a Pi 4, or 80 ms with five engrams. A dozen such calls a second would keep one
   core busy, so decision 9 limits failed calls from each address to 30 a
   minute, and lets only one be computed at a time.
+- **Connecting every engram shared with one device** takes a knock each, and
+  each knock costs 8 key exchanges for each of the answering side's engrams.
+  With 40 engrams, that's about 0.65 seconds a knock on a Pi 4, or 26 seconds
+  for all 40. Slow, but within the limits.
 - **Big files are slow but usable.** Encrypting 100 MB for the connection takes
   a Pi 4 about 14 seconds. A faster library could replace this one later without
   changing what is sent.
@@ -317,6 +345,9 @@ the cost of emulation rather than the speed of the real device.
 - Two peers that call each other at the same moment keep the same connection,
   close the other without a sync on it, and don't call again in a loop (N119)
 - Each table kept per address stops at 256 addresses
+- Two devices that share more than 32 engrams sync every one of them, in turn
+- A knock that crosses a fresh connection is answered for an engram still
+  missing
 - The demo connects two devices by hand, including a phone
 
 ## Settled in review
