@@ -35,27 +35,24 @@ final class ProvedPeer {
   final NoiseSession session;
 }
 
-/// Calls the [members] of [ensemble] as [local], over [input] and [output].
+/// Calls the [targets], over [input] and [output], and connects to the one
+/// that answers.
 ///
-/// Returns null if the call fails, whatever the reason: no answer, the stream
-/// ending, or an answer that no member sent. Throws an [ArgumentError] if
-/// [members] names none but [local], or more than [knockSlots].
+/// The targets may be in different ensembles, and the peer answers for one of
+/// them only. Returns null if the call fails, whatever the reason: no answer,
+/// the stream ending, or an answer that no target sent. Throws an
+/// [ArgumentError] if no target names a peer other than itself, or more than
+/// [knockSlots] do.
 Future<ProvedPeer?> callPeer({
   required ByteReader input,
   required Sink<List<int>> output,
-  required ConnectionKeyPair local,
-  required EnsembleId ensemble,
-  required Iterable<ConnectionKey> members,
+  required Iterable<KnockTarget> targets,
 }) async {
-  final knock = await Knock.start(
-    local: local,
-    ensemble: ensemble,
-    members: members,
-  );
+  final knock = await Knock.start(targets);
   output.add(knock.message);
   final answer = await input.read(answerLength);
   if (answer == null) return null;
-  final ({ConnectionKey remote, NoiseSession session}) found;
+  final KnockAnswer found;
   try {
     found = await knock.finish(answer);
   } on NoiseException {
@@ -63,11 +60,19 @@ Future<ProvedPeer?> callPeer({
   }
   // Proves the call is live, not recorded. It carries nothing.
   output.add(await found.session.encrypt(const []));
-  return ProvedPeer._(ensemble, local, found.remote, found.session);
+  return ProvedPeer._(found.ensemble, found.local, found.remote, found.session);
 }
 
-/// Answers a call over [input] and [output], for any of this device's
+/// Answers a call over [input] and [output], for one of this device's
 /// [engrams] that the [policy] lets the caller reach.
+///
+/// A knock may be for several of them. The policy is asked about each match in
+/// turn, and the first that isn't a stranger is answered.
+///
+/// The work between reading the knock and sending the answer runs inside
+/// [compute], so whoever runs this can let one call compute at a time without
+/// letting a silent caller hold the others up. [compute] may return null to
+/// give the call up. By default the work runs at once.
 ///
 /// Errors from [policy] pass through, since they are the app's.
 ///
@@ -81,15 +86,30 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
   required Sink<List<int>> output,
   required Iterable<LocalEngram> engrams,
   required ConnectionPolicy policy,
+  Compute compute = _atOnce,
 }) async {
   final knock = await input.read(knockLength);
   if (knock == null) return null;
-  final match = await readKnock(knock, engrams);
-  if (match == null) return null;
-  final standing = await policy.standingOf(match.ensemble, match.call.caller);
-  if (standing == Standing.stranger) return null;
+  final answered = await compute(() async {
+    for (final match in await readKnock(knock, engrams)) {
+      final standing = await policy.standingOf(
+        match.ensemble,
+        match.call.caller,
+      );
+      if (standing == Standing.stranger) continue;
+      final (:session, :message) = await match.call.answer();
+      return (
+        match: match,
+        standing: standing,
+        session: session,
+        message: message,
+      );
+    }
+    return null;
+  });
+  if (answered == null) return null;
+  final (:match, :standing, :session, :message) = answered;
 
-  final (:session, :message) = await match.call.answer();
   output.add(message);
   final confirm = await input.read(confirmLength);
   if (confirm == null) return null;
@@ -103,3 +123,9 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
     standing: standing,
   );
 }
+
+/// Runs the costly part of answering a call, or returns null to give it up.
+typedef Compute =
+    Future<R?> Function<R extends Object>(Future<R?> Function() work);
+
+Future<R?> _atOnce<R extends Object>(Future<R?> Function() work) => work();

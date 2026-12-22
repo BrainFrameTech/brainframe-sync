@@ -68,12 +68,16 @@ void main() {
     EnsembleId? as,
     ConnectionKeyPair? from,
     List<ConnectionKey>? members,
+    List<KnockTarget>? targets,
   }) => callPeer(
     input: toCaller.reader,
     output: toPeer,
-    local: from ?? caller,
-    ensemble: as ?? ensemble,
-    members: members ?? [peer.publicKey],
+    targets:
+        targets ??
+        [
+          for (final remote in members ?? [peer.publicKey])
+            (ensemble: as ?? ensemble, local: from ?? caller, remote: remote),
+        ],
   );
 
   Future<({ProvedPeer peer, Standing standing})?> answer(
@@ -244,5 +248,73 @@ void main() {
     ).wait;
     expect(calling!.remote, peer.publicKey);
     expect(answering, isNotNull);
+  });
+
+  group('a knock for several engrams', () {
+    final other = EnsembleId(const [9]);
+    late ConnectionKeyPair callerThere;
+    late ConnectionKeyPair peerThere;
+    late List<LocalEngram> engrams;
+
+    setUp(() async {
+      callerThere = await ConnectionKeyPair.generate();
+      peerThere = await ConnectionKeyPair.generate();
+      engrams = [
+        (ensemble: ensemble, key: peer),
+        (ensemble: other, key: peerThere),
+      ];
+    });
+
+    List<KnockTarget> both() => [
+      (ensemble: ensemble, local: caller, remote: peer.publicKey),
+      (ensemble: other, local: callerThere, remote: peerThere.publicKey),
+    ];
+
+    test('is answered for a later engram if the first is shared with a '
+        'stranger', () async {
+      final policy = _Policy({(other, callerThere.publicKey): Standing.member});
+      final (calling, answering) = await (
+        call(targets: both()),
+        answer(policy, engrams: engrams),
+      ).wait;
+      expect(policy.askedAbout, [
+        (ensemble, caller.publicKey),
+        (other, callerThere.publicKey),
+      ]);
+      expect(calling!.ensemble, other);
+      expect(calling.local, same(callerThere));
+      expect(calling.remote, peerThere.publicKey);
+      expect(answering!.peer.ensemble, other);
+      expect(answering.peer.remote, callerThere.publicKey);
+      expect(
+        answering.peer.session.handshakeHash,
+        calling.session.handshakeHash,
+      );
+    });
+
+    test('is answered for one engram only, the same at both ends', () async {
+      final policy = _Policy({
+        (ensemble, caller.publicKey): Standing.member,
+        (other, callerThere.publicKey): Standing.member,
+      });
+      final (calling, answering) = await (
+        call(targets: both()),
+        answer(policy, engrams: engrams),
+      ).wait;
+      expect(policy.askedAbout, [(ensemble, caller.publicKey)]);
+      expect(calling!.ensemble, ensemble);
+      expect(answering!.peer.ensemble, ensemble);
+      expect(toCaller.sent, hasLength(answerLength));
+    });
+
+    test('where the peer shares only a later one', () async {
+      final policy = _Policy({(other, callerThere.publicKey): Standing.member});
+      final (calling, answering) = await (
+        call(targets: both()),
+        answer(policy, engrams: [(ensemble: other, key: peerThere)]),
+      ).wait;
+      expect(calling!.ensemble, other);
+      expect(answering!.peer.ensemble, other);
+    });
   });
 }
