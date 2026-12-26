@@ -12,6 +12,7 @@ import 'byte_reader.dart';
 import 'doorkeeper.dart';
 import 'handshake.dart';
 import 'knock.dart';
+import 'limits.dart';
 import 'line.dart';
 import 'secure_link.dart';
 
@@ -58,9 +59,10 @@ final class SocketLine implements Line {
   void destroy() => _socket.destroy();
 }
 
-/// Listens for calls, and hands each to a [Doorkeeper].
+/// Listens for calls, and hands each to a [CallAnswerer], such as a
+/// [Doorkeeper].
 final class CallListener {
-  CallListener._(this._server, this._doorkeeper) {
+  CallListener._(this._server, this._answerer) {
     _server.listen(
       (socket) {
         final SocketLine line;
@@ -71,19 +73,19 @@ final class CallListener {
           socket.destroy();
           return;
         }
-        _doorkeeper.admit(line);
+        _answerer.admit(line);
       },
       // One failed accept must not stop the others.
       onError: (Object _) {},
     );
   }
 
-  /// Listens on [port] of [address] for calls, which [doorkeeper] answers.
+  /// Listens on [port] of [address] for calls, which [answerer] answers.
   ///
   /// A [port] of 0 lets the system choose a free one, which [port] then
   /// reports. Whoever announces it decides whether to keep it the same.
   static Future<CallListener> bind({
-    required Doorkeeper doorkeeper,
+    required CallAnswerer answerer,
     InternetAddress? address,
     int port = 0,
   }) async {
@@ -91,18 +93,18 @@ final class CallListener {
       address ?? InternetAddress.anyIPv4,
       port,
     );
-    return CallListener._(server, doorkeeper);
+    return CallListener._(server, answerer);
   }
 
   final ServerSocket _server;
-  final Doorkeeper _doorkeeper;
+  final CallAnswerer _answerer;
 
   /// The port calls arrive on.
   int get port => _server.port;
 
-  /// Stops listening, and ends every call not yet proved.
+  /// Stops listening, and closes the [CallAnswerer].
   Future<void> close() async {
-    _doorkeeper.close();
+    _answerer.close();
     await _server.close();
   }
 }
@@ -117,17 +119,56 @@ Future<({ProvedPeer peer, SecureLink link})?> dialPeer({
   required InternetAddress address,
   required int port,
   required Iterable<KnockTarget> targets,
-  Duration timeout = const Duration(seconds: 10),
+  Duration timeout = ConnectionLimits.defaultHandshakeTime,
 }) async {
   final started = Stopwatch()..start();
-  final Socket socket;
+  final line = await connectTcp(address, port, timeout: timeout);
+  if (line == null) return null;
+  final call = await callOver(
+    line,
+    targets: targets,
+    timeout: timeout - started.elapsed,
+  );
+  if (call == null) return null;
+  return (
+    peer: call.peer,
+    link: SecureLink(
+      line: call.line,
+      input: call.input,
+      session: call.peer.session,
+    ),
+  );
+}
+
+/// Opens a TCP [Line] to [port] of [address], or returns null if it can't
+/// within [timeout].
+Future<Line?> connectTcp(
+  InternetAddress address,
+  int port, {
+  Duration timeout = ConnectionLimits.defaultHandshakeTime,
+}) async {
   try {
-    socket = await Socket.connect(address, port, timeout: timeout);
+    return SocketLine(await Socket.connect(address, port, timeout: timeout));
   } on SocketException {
     return null;
   }
-  final line = SocketLine(socket);
-  final deadline = Timer(timeout - started.elapsed, line.destroy);
+}
+
+/// A call this device made, whose other end has proved itself. Whoever
+/// receives it owns the [line], and reads from it through [input] alone.
+typedef PlacedCall = ({ProvedPeer peer, Line line, ByteReader input});
+
+/// Calls the [targets] over [line], as [callPeer] does, within [timeout].
+///
+/// Returns null, having ended the line, if the call fails for any reason.
+/// Throws an [ArgumentError], having ended the line, if no target names a
+/// peer other than itself, or too many do.
+Future<PlacedCall?> callOver(
+  Line line, {
+  required Iterable<KnockTarget> targets,
+  Duration timeout = ConnectionLimits.defaultHandshakeTime,
+}) async {
+  final deadline = Timer(timeout, line.destroy);
   final input = ByteReader(line.input);
   try {
     final peer = await callPeer(input: input, output: line, targets: targets);
@@ -135,10 +176,7 @@ Future<({ProvedPeer peer, SecureLink link})?> dialPeer({
       line.destroy();
       return null;
     }
-    return (
-      peer: peer,
-      link: SecureLink(line: line, input: input, session: peer.session),
-    );
+    return (peer: peer, line: line, input: input);
   } catch (_) {
     line.destroy();
     rethrow;

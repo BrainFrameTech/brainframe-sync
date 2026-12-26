@@ -6,7 +6,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'byte_reader.dart';
+import 'connection_key.dart';
 import 'connection_policy.dart';
+import 'ensemble_id.dart';
 import 'handshake.dart';
 import 'knock.dart';
 import 'limits.dart';
@@ -34,13 +36,17 @@ typedef AnsweredCall = ({
 /// 5. is proved when its next message can be read, and handed to [onAnswered].
 ///
 /// A refused or failed call is ended without a word, and counts as a failure.
-final class Doorkeeper {
+final class Doorkeeper implements CallAnswerer {
   /// Answers calls for the engrams that the policy lets each caller reach.
+  ///
+  /// With `connected`, a knock is answered for an engram already connected to
+  /// its caller only if no other is left, as [answerCall] does.
   Doorkeeper({
     required this._engrams,
     required this._policy,
     required this._onAnswered,
     this.limits = const ConnectionLimits(),
+    this._connected,
   }) : _failures = _FailureCounts(limits);
 
   /// The limits applied.
@@ -49,6 +55,7 @@ final class Doorkeeper {
   final Iterable<LocalEngram> Function() _engrams;
   final ConnectionPolicy _policy;
   final void Function(AnsweredCall call) _onAnswered;
+  final bool Function(EnsembleId ensemble, ConnectionKey caller)? _connected;
   final _FailureCounts _failures;
   final _unproved = <_Attempt>{};
   final _fromAddress = <InternetAddress, int>{};
@@ -62,6 +69,7 @@ final class Doorkeeper {
   int get addressesWithFailures => _failures.length;
 
   /// Takes a call that has just arrived on [line].
+  @override
   void admit(Line line) {
     final address = line.address;
     if (_closed ||
@@ -79,7 +87,8 @@ final class Doorkeeper {
   }
 
   /// Stops answering, and ends every call not yet proved. Calls already
-  /// handed to [onAnswered] are not touched.
+  /// handed to `onAnswered` are not touched.
+  @override
   void close() {
     _closed = true;
     for (final attempt in [..._unproved]) {
@@ -99,6 +108,7 @@ final class Doorkeeper {
         engrams: _engrams(),
         policy: _policy,
         compute: <R extends Object>(work) => _turns.run(work, attempt.ended),
+        connected: _connected,
       );
     } catch (_) {
       _fail(attempt);

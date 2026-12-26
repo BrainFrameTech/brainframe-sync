@@ -67,7 +67,10 @@ Future<ProvedPeer?> callPeer({
 /// [engrams] that the [policy] lets the caller reach.
 ///
 /// A knock may be for several of them. The policy is asked about each match in
-/// turn, and the first that isn't a stranger is answered.
+/// turn, and the first that isn't a stranger is answered. With [connected],
+/// a match for an engram already connected to that caller is answered only if
+/// no other is left: that call then ends as a duplicate once proved, rather
+/// than as a failure, which a caller can't avoid when both ends call at once.
 ///
 /// The work between reading the knock and sending the answer runs inside
 /// [compute], so whoever runs this can let one call compute at a time without
@@ -87,25 +90,35 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
   required Iterable<LocalEngram> engrams,
   required ConnectionPolicy policy,
   Compute compute = _atOnce,
+  bool Function(EnsembleId ensemble, ConnectionKey caller)? connected,
 }) async {
   final knock = await input.read(knockLength);
   if (knock == null) return null;
   final answered = await compute(() async {
+    ({KnockMatch match, Standing standing})? chosen;
+    ({KnockMatch match, Standing standing})? duplicate;
     for (final match in await readKnock(knock, engrams)) {
       final standing = await policy.standingOf(
         match.ensemble,
         match.call.caller,
       );
       if (standing == Standing.stranger) continue;
-      final (:session, :message) = await match.call.answer();
-      return (
-        match: match,
-        standing: standing,
-        session: session,
-        message: message,
-      );
+      if (connected?.call(match.ensemble, match.call.caller) ?? false) {
+        duplicate ??= (match: match, standing: standing);
+        continue;
+      }
+      chosen = (match: match, standing: standing);
+      break;
     }
-    return null;
+    chosen ??= duplicate;
+    if (chosen == null) return null;
+    final (:session, :message) = await chosen.match.call.answer();
+    return (
+      match: chosen.match,
+      standing: chosen.standing,
+      session: session,
+      message: message,
+    );
   });
   if (answered == null) return null;
   final (:match, :standing, :session, :message) = answered;

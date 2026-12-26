@@ -28,6 +28,7 @@ final class SecureLink {
   final ByteReader _input;
   final NoiseSession _session;
   Future<void> _sent = Future.value();
+  var _unsent = 0;
   final _closed = Completer<void>();
 
   /// Completes when the link ends, from either side.
@@ -35,6 +36,9 @@ final class SecureLink {
 
   /// Whether the link has ended.
   bool get isClosed => _closed.isCompleted;
+
+  /// How many sends have not yet completed.
+  int get unsent => _unsent;
 
   /// Sends [message], at most [noiseMaxPlaintext] bytes.
   ///
@@ -51,6 +55,7 @@ final class SecureLink {
       );
     }
     final previous = _sent;
+    _unsent++;
     final sending = () async {
       // Ending the link frees sends that wait on a peer that stopped reading.
       await Future.any([previous, done]);
@@ -63,6 +68,7 @@ final class SecureLink {
     }();
     // A failed send ends the link, but doesn't stop the next one failing too.
     _sent = sending.then((_) {}, onError: (Object _) => close());
+    unawaited(_sent.whenComplete(() => _unsent--));
     return sending;
   }
 

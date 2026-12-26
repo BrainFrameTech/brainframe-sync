@@ -9,7 +9,9 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:brainframe_sync/src/connection/connection.dart';
 import 'package:brainframe_sync/src/connection/connection_key.dart';
+import 'package:brainframe_sync/src/connection/connection_manager.dart';
 import 'package:brainframe_sync/src/connection/connection_policy.dart';
 import 'package:brainframe_sync/src/connection/doorkeeper.dart';
 import 'package:brainframe_sync/src/connection/ensemble_id.dart';
@@ -47,10 +49,7 @@ void main() {
       policy: _Members({caller.publicKey}),
       onAnswered: answered.add,
     );
-    listener = await CallListener.bind(
-      doorkeeper: doorkeeper,
-      address: loopback,
-    );
+    listener = await CallListener.bind(answerer: doorkeeper, address: loopback);
   });
 
   tearDown(() => listener.close());
@@ -169,5 +168,76 @@ void main() {
     expect(await ended, isTrue);
     expect(doorkeeper.unproved, 0);
     silent.destroy();
+  });
+
+  test('two managers connect over TCP, and messages go both ways', () async {
+    final theirs = Completer<Connection>();
+    final answering = ConnectionManager(
+      engrams: () => [(ensemble: ensemble, key: peer)],
+      policy: _Members({caller.publicKey}),
+      onConnection: theirs.complete,
+    );
+    final managerListener = await CallListener.bind(
+      answerer: answering,
+      address: loopback,
+    );
+    final mine = Completer<Connection>();
+    final calling = ConnectionManager(
+      engrams: () => [(ensemble: ensemble, key: caller)],
+      policy: _Members({peer.publicKey}),
+      onConnection: mine.complete,
+    );
+    expect(
+      await calling.call(
+        address: loopback,
+        port: managerListener.port,
+        targets: [(ensemble: ensemble, local: caller, remote: peer.publicKey)],
+      ),
+      isTrue,
+    );
+    final (a, b) = await (mine.future, theirs.future).wait;
+    await a.send([1, 2, 3]);
+    expect(await b.receive(), [1, 2, 3]);
+    await b.send(List.filled(maxSyncMessage, 9));
+    expect(await a.receive(), hasLength(maxSyncMessage));
+
+    calling.close();
+    expect(await b.receive(), isNull);
+    await managerListener.close();
+    expect(answering.count, 0);
+  });
+
+  test('a manager whose call finds no one gives up', () async {
+    final closed = await ServerSocket.bind(loopback, 0);
+    final port = closed.port;
+    await closed.close();
+    final calling = ConnectionManager(
+      engrams: () => [(ensemble: ensemble, key: caller)],
+      policy: _Members({peer.publicKey}),
+      onConnection: (_) => fail('no connection expected'),
+    );
+    final targets = [
+      (ensemble: ensemble, local: caller, remote: peer.publicKey),
+    ];
+    expect(
+      await calling.call(address: loopback, port: port, targets: targets),
+      isFalse,
+    );
+    // A listener that isn't the peer: a stranger's silence.
+    expect(
+      await calling.call(
+        address: loopback,
+        port: listener.port,
+        targets: [
+          (
+            ensemble: ensemble,
+            local: caller,
+            remote: (await ConnectionKeyPair.generate()).publicKey,
+          ),
+        ],
+      ),
+      isFalse,
+    );
+    calling.close();
   });
 }
