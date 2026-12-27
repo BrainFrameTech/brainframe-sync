@@ -19,6 +19,9 @@ import 'fake_line.dart';
 
 /// Members, and callers whose answer is held back until [release].
 final class _Policy implements ConnectionPolicy {
+  @override
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) => const Stream.empty();
+
   final members = <ConnectionKey>{};
   final held = <ConnectionKey>{};
   final _waiting = <Completer<Standing>>[];
@@ -298,6 +301,9 @@ void main() {
 final class _AppBug implements Exception {}
 
 final class _Failing implements ConnectionPolicy {
+  @override
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) => const Stream.empty();
+
   @override
   Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) =>
       Future.error(_AppBug());
