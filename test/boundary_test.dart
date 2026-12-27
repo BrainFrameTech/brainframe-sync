@@ -39,6 +39,30 @@ void main() {
     expect(offenders, isEmpty);
   });
 
+  test('the public API leaves the wire format private', () {
+    // The rest of src/connection carries the handshake, the knock and the
+    // messages on the wire, which may change freely while the wire format is
+    // version 0. What the app needs from it is exported by name, and nothing
+    // else is exported at all.
+    const allowed = {
+      'connection': 'show Connection, maxSyncMessage;',
+      'connection_key': ';',
+      'connection_policy': ';',
+      'ensemble_id': ';',
+      'knock': 'show LocalEngram;',
+      'limits': ';',
+    };
+    final exports = {
+      for (final line in File('lib/brainframe_sync.dart').readAsLinesSync())
+        if (RegExp(
+              r"^export 'src/connection/(\w+)\.dart'(.*)$",
+            ).firstMatch(line)
+            case final match?)
+          match[1]!: match[2]!.trim(),
+    };
+    expect(exports, allowed);
+  });
+
   test('every Dart file carries the MPL notice', () {
     const notice = 'subject to the terms of the Mozilla Public';
     final offenders = [

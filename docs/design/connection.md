@@ -353,6 +353,17 @@ try each member not yet connected, 8 at a time. It knocks again after each
 answer, since that device may hold more of our engrams. At most 4 calls are in
 progress at once, across all addresses.
 
+**The higher key makes one call of its own at a time to a member.** A device
+can be announced at more than one address, such as its network's and a
+container bridge's. Calling it at both at once made each end hold two calls of
+its own, all a pair may have, and refuse the one the other end kept: no
+connection at all, until the retry 5 minutes later. So where the other peer
+has the lower key, and chooses, a member already being called is left out of
+other knocks until that call ends, and is then tried at the next address. The
+lower key may call at every address, since it closes the extra connections
+itself. This depends only on this device's own calls, not on names, which
+anyone can copy.
+
 - **A round fails only if nothing is answered:** no TCP connection, or every
   knock failed. A round where some knocks fail and others are answered is the
   usual result with a neighbour that shares only some engrams, and isn't a

@@ -6,9 +6,9 @@ Dart package. It is meant to exchange signed, encrypted edit records between
 peers that keep the same [`crdt_lf`](https://pub.dev/packages/crdt_lf)
 documents.
 
-> **Status: just started.** Peers can find each other on a local network, but
-> not connect or sync yet. The protocol will be unstable and unreviewed for some
-> time. Do not use it for real data.
+> **Status: early.** Peers can find each other on a local network and connect,
+> but not sync yet. The protocol will be unstable and unreviewed for some time.
+> Do not use it for real data.
 
 ## What it covers
 
@@ -34,12 +34,42 @@ Android and iOS each have their own rules for the local network, which plain
 Dart can't follow. The Flutter plugin
 [`brainframe_sync_flutter`](brainframe_sync_flutter/README.md) handles them.
 
+## Using it
+
+The app starts a `SyncPeer` with its engrams, a `ConnectionPolicy` that says
+who is a member, and a way to find other devices:
+
+```dart
+final peer = await SyncPeer.start(
+  engrams: () => [(ensemble: ensemble, key: connectionKey)],
+  policy: policy,
+  discovery: MdnsDiscovery(),
+  onConnection: (connection) {
+    // Ready: send and receive sync messages over it.
+  },
+  onAppError: (error, stack) {
+    // An error from the policy, which ended the call it came up in.
+  },
+);
+```
+
+The app then tells it when it has something to send (`wantsToSend`), when
+membership changes (`membershipChanged`), and when the device moves to another
+network or wakes (`networkChanged`).
+
 ## Try it
 
 Run this on two devices on the same network. Each lists the other:
 
 ```bash
 dart run example/discover.dart
+```
+
+This one connects them. Each prints its connection key: paste each into the
+other, then type messages back and forth:
+
+```bash
+dart run example/connect.dart
 ```
 
 ## Development

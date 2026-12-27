@@ -29,3 +29,14 @@
   once, closing those not confirmed in 10 seconds; errors from the app go to a
   new `onAppError`; and a connection holds at most 4 messages waiting to
   leave.
+- The public API: `SyncPeer` listens, announces, calls the devices it finds,
+  and hands the app each connection once it is ready. The keys, `EnsembleId`,
+  `ConnectionPolicy`, `ConnectionLimits` and `Connection` are public; the
+  handshake, the knock, the wire format and the connection manager stay
+  internal.
+  `ConnectionKey.parse` reads a key back from its text form.
+- Where the other peer has the lower key, a member is called at one address
+  at a time. A device announced at two, such as a network and a container
+  bridge, could otherwise be left with no connection.
+- `example/connect.dart` connects two devices introduced by hand, and passes
+  typed messages between them.
