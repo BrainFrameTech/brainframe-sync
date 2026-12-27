@@ -66,7 +66,7 @@ final class Connection {
       _isReady = true;
       unawaited(_send([_readyType]).catchError((Object _) {}));
     } else {
-      _readyDeadline = Timer(limits.handshakeTime, close);
+      _readyDeadline = Timer(limits.handshakeTime, _lose);
     }
     unawaited(_read());
   }
@@ -166,7 +166,13 @@ final class Connection {
     return (_receiver = Completer<Uint8List?>()).future;
   }
 
-  /// Closes the connection at once.
+  /// Whether it closed without this device deciding to close it: the other
+  /// end closed it, it went silent, it broke the protocol, "ready" never came,
+  /// or it gave up its place.
+  bool get wasLost => _wasLost;
+  var _wasLost = false;
+
+  /// Closes the connection at once, on purpose: nothing calls again for it.
   void close() {
     if (isClosed) return;
     _closed.complete();
@@ -183,6 +189,17 @@ final class Connection {
     _onClosed(this);
   }
 
+  /// Closes it, as [wasLost], to give its place to another.
+  void giveUpPlace() => _lose();
+
+  /// Closes it as lost, not on purpose, so that the manager calls again for
+  /// it. Every ending this device didn't choose comes through here.
+  void _lose() {
+    if (isClosed) return;
+    _wasLost = true;
+    close();
+  }
+
   Future<void> _send(List<int> message) {
     _pinger?.cancel();
     if (!isClosed) _pinger = Timer(limits.pingInterval, _sendPing);
@@ -191,10 +208,10 @@ final class Connection {
 
   Future<void> _read() async {
     while (!isClosed) {
-      _silenceTimer = Timer(limits.silence, close);
+      _silenceTimer = Timer(limits.silence, _lose);
       final message = await _link.receive();
       _silenceTimer?.cancel();
-      if (message == null || message.isEmpty) return close();
+      if (message == null || message.isEmpty) return _lose();
       switch (message[0]) {
         case _pingType when message.length == 1:
           continue;
@@ -208,7 +225,7 @@ final class Connection {
         default:
           // Anything else breaks the protocol: an unknown type, "ready" from
           // the peer that should send it or sent twice, a sync before ready.
-          return close();
+          return _lose();
       }
     }
   }

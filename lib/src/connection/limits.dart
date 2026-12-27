@@ -21,6 +21,14 @@ final class ConnectionLimits {
     this.pingInterval = defaultPingInterval,
     this.silence = defaultSilence,
     this.idleTime = defaultIdleTime,
+    this.callsInProgress = defaultCallsInProgress,
+    this.failedKnocks = defaultFailedKnocks,
+    this.firstWait = defaultFirstWait,
+    this.longestWait = defaultLongestWait,
+    this.membersRemembered = defaultMembersRemembered,
+    this.missTime = defaultMissTime,
+    this.retryJitter = defaultRetryJitter,
+    this.refreshInterval = defaultRefreshInterval,
   });
 
   /// The default for [unprovedCalls].
@@ -52,6 +60,31 @@ final class ConnectionLimits {
 
   /// The default for [idleTime].
   static const defaultIdleTime = Duration(minutes: 5);
+
+  /// The default for [callsInProgress].
+  static const defaultCallsInProgress = 4;
+
+  /// The default for [failedKnocks]: half of [defaultFailedCalls], so a caller
+  /// never trips the limit of an honest peer that keeps the defaults.
+  static const defaultFailedKnocks = 15;
+
+  /// The default for [firstWait].
+  static const defaultFirstWait = Duration(seconds: 30);
+
+  /// The default for [longestWait].
+  static const defaultLongestWait = Duration(hours: 1);
+
+  /// The default for [membersRemembered].
+  static const defaultMembersRemembered = 4096;
+
+  /// The default for [missTime].
+  static const defaultMissTime = Duration(hours: 1);
+
+  /// The default for [retryJitter].
+  static const defaultRetryJitter = Duration(seconds: 30);
+
+  /// The default for [refreshInterval].
+  static const defaultRefreshInterval = Duration(hours: 1);
 
   /// Calls being answered whose callers have not yet proved themselves.
   final int unprovedCalls;
@@ -89,4 +122,37 @@ final class ConnectionLimits {
   /// How long a connection must go without a sync message, pings not
   /// counting, before it gives up its place to a new one when all are taken.
   final Duration idleTime;
+
+  /// Calls this device is making at once, across all addresses. A round to
+  /// one address makes one at a time.
+  final int callsInProgress;
+
+  /// Knocks this device lets fail at one address in a [failureWindow]. Once
+  /// they have, its round there pauses until the window ends, rather than
+  /// risk the other side refusing it unread and counting real members missed.
+  final int failedKnocks;
+
+  /// The wait after a round to an address where nothing answered, doubling
+  /// after each such round to [longestWait]. Rounds to one address also start
+  /// at most once in this time, whatever starts them.
+  final Duration firstWait;
+
+  /// The longest wait before calling an address again.
+  final Duration longestWait;
+
+  /// The most members this device remembers as not at an address, and the
+  /// most it holds back from calling after they lost their place. The oldest
+  /// is forgotten first.
+  final int membersRemembered;
+
+  /// How long a member is remembered as not at an address.
+  final Duration missTime;
+
+  /// The most added at random to [idleTime] before calling again for a member
+  /// that lost its place, so that two devices seldom call each other at once.
+  final Duration retryJitter;
+
+  /// How often every known address is tried again, for the members that
+  /// aren't connected or remembered as not there.
+  final Duration refreshInterval;
 }

@@ -27,4 +27,9 @@ abstract interface class ConnectionPolicy {
   /// message can be sent again by anyone. So the answer must not change
   /// anything, or be shown to anyone, until the connection is proved.
   Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key);
+
+  /// The connection keys of the members of [ensemble] that this device may
+  /// call, its own included or not. Read a few at a time, so the list is never
+  /// held whole.
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble);
 }

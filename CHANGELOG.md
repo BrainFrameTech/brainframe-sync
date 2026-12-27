@@ -14,3 +14,8 @@
   ensemble, chosen by the peer with the lower key; pings and dropping silent
   connections; at most 32 connections, taking turns; and closing a removed
   member's connections.
+- Calling out, also internal: rounds of calls to each device discovery finds,
+  with members missed at an address remembered, a wait after rounds that
+  connect nothing, a budget of failed knocks, at most 4 calls at once, and
+  calling again for engrams that lost their place. The app now lists each
+  engram's members.

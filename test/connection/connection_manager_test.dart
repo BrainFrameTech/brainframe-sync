@@ -6,122 +6,20 @@
 library;
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:brainframe_sync/src/connection/connection.dart';
 import 'package:brainframe_sync/src/connection/connection_key.dart';
 import 'package:brainframe_sync/src/connection/connection_manager.dart';
 import 'package:brainframe_sync/src/connection/connection_policy.dart';
 import 'package:brainframe_sync/src/connection/ensemble_id.dart';
-import 'package:brainframe_sync/src/connection/knock.dart';
 import 'package:brainframe_sync/src/connection/limits.dart';
 import 'package:brainframe_sync/src/connection/secure_link.dart';
 import 'package:brainframe_sync/src/connection/tcp.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:test/test.dart';
 
+import 'devices.dart';
 import 'line_pair.dart';
-
-final class _Policy implements ConnectionPolicy {
-  final standings = <(EnsembleId, ConnectionKey), Standing>{};
-
-  /// Each answer after the first [honest] for a key is "stranger", as if the
-  /// app removed it in between.
-  int? honest;
-
-  /// Whether the answers after the first [honest] throw instead.
-  var fails = false;
-  var _asked = 0;
-
-  @override
-  Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) async {
-    final honest = this.honest;
-    if (honest != null && ++_asked > honest) {
-      if (fails) throw StateError('The app failed.');
-      return Standing.stranger;
-    }
-    return standings[(ensemble, key)] ?? Standing.stranger;
-  }
-}
-
-/// A device, with one key in each of its ensembles.
-final class _Device {
-  _Device(this.address, this.keys);
-
-  final String address;
-  final Map<EnsembleId, ConnectionKeyPair> keys;
-  final policy = _Policy();
-  final connections = <Connection>[];
-
-  /// This device's end of each line it opened.
-  final lines = <PairedLine>[];
-  late final ConnectionManager manager;
-
-  List<LocalEngram> get engrams => [
-    for (final MapEntry(:key, :value) in keys.entries)
-      (ensemble: key, key: value),
-  ];
-
-  /// Starts its manager, which reaches the others in [network] by address.
-  void start(
-    Map<String, _Device> network, {
-    ConnectionLimits limits = const ConnectionLimits(),
-    Duration? latency,
-  }) {
-    manager = ConnectionManager(
-      engrams: () => engrams,
-      policy: policy,
-      onConnection: connections.add,
-      limits: limits,
-      connect: (address, port) async {
-        final other = network[address.address];
-        if (other == null) return null;
-        final (mine, theirs) = linePair(
-          first: this.address,
-          second: other.address,
-          latency: latency,
-        );
-        other.manager.admit(theirs);
-        lines.add(mine);
-        return mine;
-      },
-    );
-  }
-
-  /// Lets [other] in, in every ensemble both are in.
-  void welcome(_Device other) {
-    for (final MapEntry(:key, :value) in other.keys.entries) {
-      if (keys.containsKey(key)) {
-        policy.standings[(key, value.publicKey)] = Standing.member;
-      }
-    }
-  }
-
-  /// Calls [other] for the [ensembles], or every one both are in.
-  Future<bool> call(_Device other, [Iterable<EnsembleId>? ensembles]) =>
-      manager.call(
-        address: InternetAddress(other.address),
-        port: 1,
-        targets: [
-          for (final ensemble in ensembles ?? keys.keys)
-            if (other.keys[ensemble] case final theirs?)
-              (
-                ensemble: ensemble,
-                local: keys[ensemble]!,
-                remote: theirs.publicKey,
-              ),
-        ],
-      );
-
-  /// Its open connection to [other] in [ensemble], ready or not.
-  Iterable<Connection> openTo(_Device other, EnsembleId ensemble) =>
-      connections.where(
-        (c) =>
-            !c.isClosed &&
-            c.ensemble == ensemble &&
-            c.remote == other.keys[ensemble]!.publicKey,
-      );
-}
 
 void main() {
   final one = EnsembleId(const [1]);
@@ -136,7 +34,7 @@ void main() {
 
   /// Two devices in the first [count] ensembles; the first has the lower key
   /// in each if [firstIsLower].
-  (_Device, _Device) twoDevices({bool firstIsLower = true, int count = 1}) {
+  (Device, Device) twoDevices({bool firstIsLower = true, int count = 1}) {
     final lower = <EnsembleId, ConnectionKeyPair>{};
     final higher = <EnsembleId, ConnectionKeyPair>{};
     for (var i = 0; i < count; i++) {
@@ -145,19 +43,19 @@ void main() {
       lower[ensembles[i]] = a;
       higher[ensembles[i]] = b;
     }
-    final first = _Device('10.0.0.1', firstIsLower ? lower : higher);
-    final second = _Device('10.0.0.2', firstIsLower ? higher : lower);
+    final first = Device('10.0.0.1', firstIsLower ? lower : higher);
+    final second = Device('10.0.0.2', firstIsLower ? higher : lower);
     first.welcome(second);
     second.welcome(first);
     return (first, second);
   }
 
   void start(
-    List<_Device> devices, {
+    List<Device> devices, {
     ConnectionLimits limits = const ConnectionLimits(),
     Duration? latency,
   }) {
-    final network = {for (final d in devices) d.address: d};
+    final network = {for (final d in devices) (d.address, d.port): d};
     for (final device in devices) {
       device.start(network, limits: limits, latency: latency);
     }
@@ -191,10 +89,10 @@ void main() {
       fakeAsync((async) {
         final (a, b) = twoDevices(firstIsLower: callerIsLower);
         start([a, b]);
-        bool? proved;
-        a.call(b).then((p) => proved = p);
+        CallOutcome? outcome;
+        a.call(b).then((o) => outcome = o);
         async.flushMicrotasks();
-        expect(proved, isTrue);
+        expect(outcome, CallOutcome.answered);
         expect(a.connections, hasLength(1));
         expect(b.connections, hasLength(1));
         final [mine] = a.connections;
@@ -260,7 +158,7 @@ void main() {
         '(the thief has the ${thiefIsLower ? 'lower' : 'higher'} key)', () {
       fakeAsync((async) {
         final (a, b) = twoDevices(firstIsLower: thiefIsLower);
-        final thief = _Device('10.6.6.6', a.keys)..welcome(b);
+        final thief = Device('10.6.6.6', a.keys)..welcome(b);
         start([a, b, thief]);
         a.call(b);
         async.flushMicrotasks();
@@ -610,10 +508,10 @@ void main() {
       expect(a.connections.every((c) => c.isClosed), isTrue);
       expect(b.connections.every((c) => c.isClosed), isTrue);
       expect(async.pendingTimers, isEmpty);
-      bool? proved;
-      a.call(b).then((p) => proved = p);
+      CallOutcome? outcome;
+      a.call(b).then((o) => outcome = o);
       async.flushMicrotasks();
-      expect(proved, isFalse);
+      expect(outcome, CallOutcome.nothingToCall);
     });
   });
 
@@ -749,7 +647,7 @@ void main() {
     () {
       fakeAsync((async) {
         final (a, b) = twoDevices(firstIsLower: false);
-        final c = _Device('10.0.0.3', {one: keys[11]})..welcome(a);
+        final c = Device('10.0.0.3', {one: keys[11]})..welcome(a);
         a.welcome(c);
         start([a, b, c], limits: const ConnectionLimits(places: 2));
         // B has the lower key, and opens connections it never makes ready.
@@ -799,7 +697,7 @@ void main() {
       // A has the higher key, so a duplicate from B waits at A for "ready".
       final (a, b) = twoDevices(firstIsLower: false, count: 3);
       // Only A is full, so A is the one that makes room.
-      final network = {a.address: a, b.address: b};
+      final network = {(a.address, a.port): a, (b.address, b.port): b};
       a.start(network, limits: const ConnectionLimits(places: 2));
       b.start(network);
       b.call(a, [ensembles[0]]);

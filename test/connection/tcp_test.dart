@@ -27,6 +27,10 @@ final class _Members implements ConnectionPolicy {
   final Set<ConnectionKey> keys;
 
   @override
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) =>
+      Stream.fromIterable(keys);
+
+  @override
   Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) async =>
       keys.contains(key) ? Standing.member : Standing.stranger;
 }
@@ -193,7 +197,7 @@ void main() {
         port: managerListener.port,
         targets: [(ensemble: ensemble, local: caller, remote: peer.publicKey)],
       ),
-      isTrue,
+      CallOutcome.answered,
     );
     final (a, b) = await (mine.future, theirs.future).wait;
     await a.send([1, 2, 3]);
@@ -221,7 +225,7 @@ void main() {
     ];
     expect(
       await calling.call(address: loopback, port: port, targets: targets),
-      isFalse,
+      CallOutcome.unreachable,
     );
     // A listener that isn't the peer: a stranger's silence.
     expect(
@@ -236,7 +240,7 @@ void main() {
           ),
         ],
       ),
-      isFalse,
+      CallOutcome.unanswered,
     );
     calling.close();
   });

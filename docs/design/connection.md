@@ -231,6 +231,9 @@ These are starting values, private to each device, so they can change freely.
 | Failed calls from one address | 30 a minute, then refused unread |
 | Outgoing calls in progress | 4 |
 | Wait before calling a failed address again | 30 seconds, doubling to 1 hour |
+| Members remembered as not at an address | 4,096, each for 1 hour |
+| Failed knocks at one address | 15 a minute, then the round pauses |
+| Wait before trying again for an engram that lost its place | 5 minutes, plus up to 30 seconds |
 | Members in one knock | 8, from any of the caller's engrams |
 | Addresses remembered for each limit kept per address | 256, the oldest dropped first |
 | Proved connections | 32 |
@@ -307,15 +310,58 @@ A change in an engram without a place waits for its turn: with 40 engrams
 between two devices, at most a few rounds. What remains: if more than 32 engrams
 sync without pause, the rest wait until one goes quiet.
 
-**Still to decide, for calling out.** The connection manager answers calls,
-settles duplicates, takes turns at the 32 places and makes single calls. Rounds
-of calls come next, with the 4 in progress, the wait before calling again and
-its table of 256 addresses. Three things need deciding first:
+**Calling out, in rounds.** A round is every knock to one address needed to
+try each member not yet connected, 8 at a time. It knocks again after each
+answer, since that device may hold more of our engrams. At most 4 calls are in
+progress at once, across all addresses.
 
-- what counts as a failed round when some knocks were answered
-- what resets the wait
-- what starts the next round for engrams still not connected, which turn-taking
-  depends on
+- **A round fails only if nothing is answered:** no TCP connection, or every
+  knock failed. A round where some knocks fail and others are answered is the
+  usual result with a neighbour that shares only some engrams, and isn't a
+  failure.
+- **Misses are remembered.** For each address and port, the members whose
+  knocks failed there are left out of its next rounds. The port matters
+  because two devices can share an address. Misses are forgotten after an
+  hour, when that address is tried again, or at once when a different device is
+  announced there under a new name. At most 4,096 are kept, the oldest dropped
+  first. A newly added member is never one of them.
+- **Rounds to one address start at most once in 30 seconds,** counted from the
+  last, whatever starts them. So forged announcements can't start more, nor
+  put off a real round.
+- **The wait before calling again** follows a failed round: 30 seconds,
+  doubling to an hour, kept for each address, not each port. A successful
+  round clears it, and so does a different device announced there, though the
+  30 seconds since the last round still apply. A round that only misses while
+  this device has a connection at that address doesn't count as failed: the
+  device there is answering, just not for those members, and counting it would
+  make the hourly retries for them hold back everything else. A newly added
+  member clears nothing: its device discovers this one and calls it.
+- **A change of network, or waking from sleep,** clears every wait and every
+  miss, since the same address may now be a different device. The app says
+  when, since discovery restarts by itself.
+- **A caller keeps well under the other side's limit.** It lets at most 15
+  knocks fail at one address in a minute, half the 30 an answering side
+  allows. Then the round pauses until the minute is over, and doesn't count as
+  failed. A knock refused unread looks like a miss, so tripping an honest
+  peer's limit would hide its members for an hour.
+- **A full device doesn't call** while none of its places is idle. The members
+  it would have called are tried again after 5 minutes.
+- **A round starts** when discovery finds a device or a different one is
+  announced, and when the app has something to send in an engram that isn't
+  connected. An engram that loses its connection, or is refused because the
+  other device is full, is tried again after 5 minutes and up to 30 seconds
+  more at random. Every address is tried again each hour, for the members that
+  aren't connected or remembered misses. Closing a connection on purpose, for a
+  removed member or on shutting down, starts nothing.
+- **The app lists the members.** It answers which keys belong to an engram as a
+  stream, read a few at a time, so the list is never held whole.
+
+The 5 minutes match the idle time: a place can't be taken from a connection
+that has carried a sync message more recently. The random extra makes two
+devices less likely to call each other at once. Two devices that share 40
+engrams have 8 waiting at a time, so every engram gets a turn within about 25
+minutes, and at once when there's something to send. That costs about 8
+handshakes every 5 minutes, under 2% of one core on a Pi 4.
 
 ### 10. Known addresses
 
@@ -394,7 +440,11 @@ the cost of emulation rather than the speed of the real device.
   close the other without a sync on it, and don't call again in a loop (N119),
   whichever order their messages cross in
 - Each table kept per address stops at 256 addresses
-- Two devices that share more than 32 engrams sync every one of them, in turn
+- Two devices that share more than 32 engrams sync every one of them, in turn,
+  each within about 25 minutes
+- A round to a neighbour that shares some engrams doesn't wait before calling
+  again, and doesn't knock again for members that weren't there
+- No more than 4 calls are in progress at once, and the misses stop at 4,096
 - A knock that crosses a fresh connection is answered for an engram still
   missing
 - The demo connects two devices by hand, including a phone

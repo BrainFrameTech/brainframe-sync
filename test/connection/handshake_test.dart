@@ -16,6 +16,9 @@ import 'package:test/test.dart';
 
 /// The app's answers, from a fixed list.
 final class _Policy implements ConnectionPolicy {
+  @override
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) => const Stream.empty();
+
   _Policy(this.standings);
 
   final Map<(EnsembleId, ConnectionKey), Standing> standings;
