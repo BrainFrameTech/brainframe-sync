@@ -587,22 +587,43 @@ void main() {
     });
   });
 
+  test('at most 4 messages wait to leave, for a peer that stops reading', () {
+    fakeAsync((async) {
+      final (a, b) = twoDevices();
+      start([a, b]);
+      a.call(b);
+      async.flushMicrotasks();
+      final [mine] = a.connections;
+      a.lines.single.stalled = true;
+      for (var i = 0; i < 4; i++) {
+        unawaited(mine.send(List.filled(maxSyncMessage, i)).catchError((_) {}));
+      }
+      async.flushMicrotasks();
+      expect(mine.unsent, 4);
+      expect(() => mine.send([9]), throwsStateError);
+      // Pings still go, one at a time, behind them.
+      async.elapse(const Duration(minutes: 1));
+      expect(mine.unsent, 5);
+      expect(() => mine.send([9]), throwsStateError);
+      a.manager.close();
+      b.manager.close();
+      async.flushMicrotasks();
+    });
+  });
+
   test('an error from the app while registering a call ends it, and is '
       'reported', () {
-    final errors = <Object>[];
-    runZonedGuarded(() {
-      fakeAsync((async) {
-        final (a, b) = twoDevices();
-        start([a, b]);
-        b.policy.honest = 1;
-        b.policy.fails = true;
-        a.call(b);
-        async.elapse(const Duration(seconds: 1));
-        expect(a.manager.count, 0);
-        expect(b.manager.count, 0);
-      });
-    }, (error, _) => errors.add(error));
-    expect(errors, [isA<StateError>()]);
+    fakeAsync((async) {
+      final (a, b) = twoDevices();
+      start([a, b]);
+      b.policy.honest = 1;
+      b.policy.fails = true;
+      a.call(b);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.count, 0);
+      expect(b.manager.count, 0);
+      expect(b.appErrors, [isA<StateError>()]);
+    });
   });
 
   group('two full devices that call each other at once still connect', () {

@@ -8,6 +8,7 @@ library;
 import 'dart:io';
 
 import 'package:brainframe_sync/src/connection/connection_key.dart';
+import 'package:brainframe_sync/src/connection/connection_manager.dart';
 import 'package:brainframe_sync/src/connection/connection_policy.dart';
 import 'package:brainframe_sync/src/connection/ensemble_id.dart';
 import 'package:brainframe_sync/src/connection/limits.dart';
@@ -79,6 +80,8 @@ void main() {
     expect(limits.missTime, const Duration(hours: 1));
     expect(limits.retryJitter, const Duration(seconds: 30));
     expect(limits.refreshInterval, const Duration(hours: 1));
+    expect(limits.unsentMessages, 4);
+    expect(limits.appQuestions, 16);
   });
 
   test('a device found is called for every engram both are in, 8 to a knock '
@@ -433,6 +436,81 @@ void main() {
     });
   });
 
+  test('rounds for devices discovery forgets stop, and call nobody', () {
+    fakeAsync((async) {
+      // Fifty devices that answer nobody are announced at once, faster than
+      // calls end, with room to remember 4 and make 1 call at a time.
+      final a = device('10.0.0.1');
+      final others = [for (var i = 0; i < 50; i++) device('10.0.1.$i')];
+      absentMembers(a, ensembles[0], 1);
+      startAll(
+        [a, ...others],
+        limits: const ConnectionLimits(
+          addressesRemembered: 4,
+          callsInProgress: 1,
+        ),
+        latency: const Duration(seconds: 1),
+      );
+      for (final other in others) {
+        a.discover(other);
+        async.elapse(const Duration(milliseconds: 10));
+        expect(a.manager.waitingToCall, lessThanOrEqualTo(4));
+      }
+      final dialled = a.dialled.length;
+      async.elapse(const Duration(minutes: 2));
+      // After the first call, only the 4 still known are called.
+      expect(a.dialled.skip(dialled).toSet(), {
+        for (var i = 46; i < 50; i++) '10.0.1.$i',
+      });
+    });
+  });
+
+  test('rounds still waiting on the app are bounded', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final others = [for (var i = 0; i < 50; i++) device('10.0.1.$i')];
+      a.policy.listStalls = true;
+      startAll([
+        a,
+        ...others,
+      ], limits: const ConnectionLimits(addressesRemembered: 4));
+      for (final other in others) {
+        a.discover(other);
+        async.elapse(const Duration(milliseconds: 10));
+      }
+      expect(a.policy.listings, 8, reason: 'twice the devices remembered');
+
+      // The app gets 10 seconds to list them. Then the rounds end, and the
+      // devices still known get theirs.
+      async.elapse(const Duration(seconds: 10));
+      expect(a.policy.listings, 12);
+    });
+  });
+
+  test('a device lost is called no more, even in the middle of a round', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final s = device('10.0.0.2');
+      absentMembers(a, ensembles[0], 80);
+      startAll([a, s], latency: const Duration(seconds: 1));
+      a.discover(s);
+      async.elapse(const Duration(seconds: 3));
+      final knocks = a.dialled.length;
+      expect(knocks, inInclusiveRange(1, 3), reason: '10 knocks to make');
+      a.manager.discovered(
+        CandidateLost(
+          Candidate(
+            name: s.name,
+            address: InternetAddress(s.address),
+            port: s.port,
+          ),
+        ),
+      );
+      async.elapse(const Duration(minutes: 2));
+      expect(a.dialled, hasLength(knocks));
+    });
+  });
+
   test('a round asked for during another runs once that one ends', () {
     fakeAsync((async) {
       final a = device('10.0.0.1', count: 2);
@@ -654,6 +732,311 @@ void main() {
     });
   });
 
+  test('a line opened after the network changed carries no knock', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1')..dialTime = const Duration(seconds: 1);
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      startAll([a, b]);
+      a.discover(b);
+      async.elapse(const Duration(milliseconds: 500));
+      a.manager.networkChanged();
+      async.elapse(const Duration(seconds: 20));
+      expect(a.lines.single.destroyed, isTrue);
+      expect(b.policy.questions, 0);
+    });
+  });
+
+  test('a call proved before the network changed is refused once the app '
+      'answers', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      a.policy.holdsSecond = true;
+      // A's first question about B is when taking the call; make it the
+      // second.
+      a.policy.standingOf(ensembles[0], b.keys[ensembles[0]]!.publicKey);
+      startAll([a, b]);
+      a.discover(b);
+      async.elapse(const Duration(milliseconds: 100));
+      expect(a.manager.beingChecked, 1);
+      a.manager.networkChanged();
+      a.policy.releaseHeld();
+      async.flushMicrotasks();
+      expect(a.manager.places, 0);
+      expect(a.lines.single.destroyed, isTrue);
+    });
+  });
+
+  test('a call being taken when membership changes is refused', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      b.policy.holdsSecond = true;
+      startAll([a, b]);
+      a.call(b);
+      async.elapse(const Duration(milliseconds: 100));
+      expect(b.manager.beingChecked, 1);
+      // B's app removes A, but its answer, already decided, says member.
+      b.policy.standings.clear();
+      b.manager.membershipChanged(ensembles[0]);
+      b.policy.releaseHeld();
+      async.flushMicrotasks();
+      expect(b.manager.places, 0);
+      expect(a.lines.single.destroyed, isTrue);
+    });
+  });
+
+  test('calls waiting for a turn are bounded, direct calls too', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final s = device('10.0.0.2');
+      a.welcome(s);
+      startAll(
+        [a, s],
+        limits: const ConnectionLimits(
+          callsInProgress: 1,
+          addressesRemembered: 2,
+        ),
+        latency: const Duration(seconds: 1),
+      );
+      final outcomes = <CallOutcome>[];
+      for (var i = 0; i < 10; i++) {
+        a.call(s).then(outcomes.add);
+      }
+      async.flushMicrotasks();
+      expect(a.manager.waitingToCall, 4);
+      expect(outcomes, List.filled(5, CallOutcome.busy));
+      a.manager.close();
+      s.manager.close();
+      async.flushMicrotasks();
+    });
+  });
+
+  test('a paused round is forgotten with its device', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final others = [for (var i = 0; i < 10; i++) device('10.0.1.$i')];
+      absentMembers(a, ensembles[0], 16);
+      startAll(
+        [a, ...others],
+        limits: const ConnectionLimits(failedKnocks: 1, addressesRemembered: 2),
+      );
+      for (final other in others) {
+        a.discover(other);
+        async.flushMicrotasks();
+        expect(a.manager.pausedRounds, lessThanOrEqualTo(2));
+      }
+      expect(a.manager.pausedRounds, greaterThan(0));
+      final last = others.last;
+      a.manager.discovered(
+        CandidateLost(
+          Candidate(
+            name: last.name,
+            address: InternetAddress(last.address),
+            port: last.port,
+          ),
+        ),
+      );
+      expect(a.manager.pausedRounds, lessThanOrEqualTo(1));
+    });
+  });
+
+  test('one member the app stalls on holds up no removal', () {
+    fakeAsync((async) {
+      final b = device('10.0.0.2');
+      final callers = [for (var i = 0; i < 3; i++) device('10.0.1.$i')];
+      for (final caller in callers) {
+        befriend(caller, b);
+      }
+      startAll([b, ...callers]);
+      for (final caller in callers) {
+        caller.call(b);
+      }
+      async.elapse(const Duration(seconds: 1));
+      expect(b.manager.places, 3);
+      // The app stalls on the first, and has removed the last.
+      final keys = [for (final c in callers) c.keys[ensembles[0]]!.publicKey];
+      b.policy.stalls.add(keys.first);
+      b.policy.standings.remove((ensembles[0], keys.last));
+      b.manager.membershipChanged(ensembles[0]);
+      async.flushMicrotasks();
+      expect(b.openTo(callers.last, ensembles[0]), isEmpty);
+      expect(b.openTo(callers[1], ensembles[0]), hasLength(1));
+      expect(b.openTo(callers.first, ensembles[0]), hasLength(1));
+      // Unconfirmed after 10 seconds, it is closed too.
+      async.elapse(const Duration(seconds: 10));
+      expect(b.openTo(callers.first, ensembles[0]), isEmpty);
+      expect(b.openTo(callers[1], ensembles[0]), hasLength(1));
+    });
+  });
+
+  test('an app that throws at once is reported, and costs no question', () {
+    fakeAsync((async) {
+      final b = device('10.0.0.2');
+      final callers = [for (var i = 0; i < 20; i++) device('10.0.1.$i')];
+      for (final caller in callers) {
+        befriend(caller, b);
+      }
+      b.policy.throwsSecond = true;
+      startAll([b, ...callers]);
+      for (final caller in callers.take(19)) {
+        caller.call(b);
+        async.elapse(const Duration(milliseconds: 100));
+      }
+      expect(b.appErrors, hasLength(19));
+      expect(b.manager.places, 0);
+      // The 20th is let in: no answer is still counted as awaited.
+      b.policy.throwsSecond = false;
+      callers.last.call(b);
+      async.elapse(const Duration(milliseconds: 100));
+      expect(b.manager.places, 1);
+    });
+  });
+
+  test('a round kept from a turn by a full queue runs once one frees', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final s = device('10.0.0.2');
+      final b = device('10.0.0.3');
+      a.welcome(s);
+      befriend(a, b);
+      startAll(
+        [a, s, b],
+        limits: const ConnectionLimits(
+          callsInProgress: 1,
+          addressesRemembered: 2,
+        ),
+        latency: const Duration(seconds: 1),
+      );
+      // Direct calls fill the turn and the queue.
+      for (var i = 0; i < 5; i++) {
+        a.call(s);
+      }
+      async.flushMicrotasks();
+      a.discover(b);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 0);
+      // It runs once the 30 seconds since it started are over.
+      async.elapse(const Duration(seconds: 60));
+      expect(a.manager.places, 1);
+    });
+  });
+
+  test('a device lost while waiting for a round lets the next one in', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final others = [for (var i = 0; i < 6; i++) device('10.0.1.$i')];
+      a.policy.listStalls = true;
+      startAll([
+        a,
+        ...others,
+      ], limits: const ConnectionLimits(addressesRemembered: 2));
+      // Four rounds stall, a second apart; the last two devices wait.
+      for (final other in others) {
+        a.discover(other);
+        async.elapse(const Duration(seconds: 1));
+      }
+      expect(a.policy.listings, 4);
+      final lost = others[4];
+      a.manager.discovered(
+        CandidateLost(
+          Candidate(
+            name: lost.name,
+            address: InternetAddress(lost.address),
+            port: lost.port,
+          ),
+        ),
+      );
+      // The first stalled round ends 10 seconds in, and lets in the last.
+      async.elapse(const Duration(seconds: 4, milliseconds: 500));
+      expect(a.policy.listings, 5);
+    });
+  });
+
+  test('rounds end without waiting for the app to finish cancelling', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final others = [for (var i = 0; i < 40; i++) device('10.0.1.$i')];
+      absentMembers(a, ensembles[0], 1);
+      a.policy.listHangs = true;
+      startAll([
+        a,
+        ...others,
+      ], limits: const ConnectionLimits(addressesRemembered: 2));
+      for (final other in others) {
+        a.discover(other);
+        async.elapse(const Duration(seconds: 11));
+        expect(a.manager.rounds, lessThanOrEqualTo(1));
+      }
+      // Cancels that never finish stop new listings at 16.
+      expect(a.policy.listings, 16);
+    });
+  });
+
+  test('a round stopped mid-listing ends without waiting for the app', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final s = device('10.0.0.2');
+      // A full knock's worth, given at once; then the listing hangs.
+      absentMembers(a, ensembles[0], 8);
+      a.policy.listHangs = true;
+      startAll([a, s], latency: const Duration(seconds: 1));
+      a.discover(s);
+      async.elapse(const Duration(milliseconds: 500));
+      expect(a.manager.calling, 1);
+      a.manager.discovered(
+        CandidateLost(
+          Candidate(
+            name: s.name,
+            address: InternetAddress(s.address),
+            port: s.port,
+          ),
+        ),
+      );
+      async.elapse(const Duration(seconds: 5));
+      expect(a.manager.rounds, 0);
+    });
+  });
+
+  test('closing lets go of proved calls waiting for the app', () {
+    fakeAsync((async) {
+      final b = device('10.0.0.2');
+      final callers = [for (var i = 0; i < 3; i++) device('10.0.1.$i')];
+      for (final caller in callers) {
+        befriend(caller, b);
+      }
+      b.policy.stallsSecond = true;
+      startAll([b, ...callers]);
+      for (final caller in callers) {
+        caller.call(b);
+      }
+      async.elapse(const Duration(milliseconds: 100));
+      expect(b.manager.beingChecked, 3);
+      b.manager.close();
+      async.flushMicrotasks();
+      expect(b.manager.beingChecked, 0);
+      expect(callers.map((c) => c.lines.single.destroyed), everyElement(true));
+    });
+  });
+
+  test('a call under way when the network changes is dropped', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      startAll([a, b], latency: const Duration(milliseconds: 100));
+      a.discover(b);
+      async.elapse(const Duration(milliseconds: 150));
+      a.manager.networkChanged();
+      async.elapse(const Duration(seconds: 20));
+      expect(a.manager.places, 0);
+      expect(a.lines.single.destroyed, isTrue);
+    });
+  });
+
   test('closing during a knock leaves no timers', () {
     fakeAsync((async) {
       final a = device('10.0.0.1');
@@ -680,6 +1063,50 @@ void main() {
       async.elapse(const Duration(seconds: 1));
       expect(a.manager.places, 0);
       expect(a.manager.calling, 0);
+    });
+  });
+
+  test('proved calls wait for the app at most 10 seconds, 16 at a time', () {
+    fakeAsync((async) {
+      final b = device('10.0.0.2');
+      final callers = [for (var i = 0; i < 20; i++) device('10.0.1.$i')];
+      for (final caller in callers) {
+        befriend(caller, b);
+      }
+      b.policy.stallsSecond = true;
+      startAll([b, ...callers]);
+      for (final caller in callers) {
+        caller.call(b);
+        async.elapse(const Duration(milliseconds: 100));
+      }
+      expect(b.manager.beingChecked, 16);
+      expect(callers.where((c) => c.lines.single.destroyed), hasLength(4));
+      async.elapse(const Duration(seconds: 10));
+      expect(b.manager.beingChecked, 0);
+      expect(b.manager.places, 0);
+
+      // The app still owes those answers, so the next calls are refused at
+      // once.
+      final more = [for (var i = 0; i < 5; i++) device('10.0.2.$i')];
+      for (final caller in more) {
+        befriend(caller, b);
+        caller.start({
+          for (final d in [b, ...more]) (d.address, d.port): d,
+        });
+        caller.call(b);
+      }
+      async.elapse(const Duration(milliseconds: 100));
+      expect(b.manager.beingChecked, 0);
+      expect(more.map((c) => c.lines.single.destroyed), everyElement(true));
+      for (final caller in more) {
+        caller.manager.close();
+      }
+      b.manager.close();
+      for (final caller in callers) {
+        caller.manager.close();
+      }
+      async.flushMicrotasks();
+      expect(async.pendingTimers, isEmpty);
     });
   });
 

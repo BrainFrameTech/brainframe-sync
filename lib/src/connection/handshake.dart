@@ -77,6 +77,9 @@ Future<ProvedPeer?> callPeer({
 /// letting a silent caller hold the others up. [compute] may return null to
 /// give the call up. By default the work runs at once.
 ///
+/// Once [givenUp] completes, the work stops at its next step, so a call given
+/// up doesn't keep the app or the processor busy.
+///
 /// Errors from [policy] pass through, since they are the app's.
 ///
 /// Returns null, having sent nothing, if the call is refused: a stranger,
@@ -91,13 +94,18 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
   required ConnectionPolicy policy,
   Compute compute = _atOnce,
   bool Function(EnsembleId ensemble, ConnectionKey caller)? connected,
+  Future<void>? givenUp,
 }) async {
+  var over = false;
+  unawaited(givenUp?.then((_) => over = true));
   final knock = await input.read(knockLength);
   if (knock == null) return null;
   final answered = await compute(() async {
     ({KnockMatch match, Standing standing})? chosen;
     ({KnockMatch match, Standing standing})? duplicate;
-    for (final match in await readKnock(knock, engrams)) {
+    final matches = await readKnock(knock, engrams);
+    for (final match in matches) {
+      if (over) return null;
       final standing = await policy.standingOf(
         match.ensemble,
         match.call.caller,
@@ -111,7 +119,7 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
       break;
     }
     chosen ??= duplicate;
-    if (chosen == null) return null;
+    if (chosen == null || over) return null;
     final (:session, :message) = await chosen.match.call.answer();
     return (
       match: chosen.match,

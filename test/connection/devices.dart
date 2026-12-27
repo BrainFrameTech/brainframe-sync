@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -23,8 +24,47 @@ final class TestPolicy implements ConnectionPolicy {
   /// Whether listing members fails.
   var listFails = false;
 
+  /// Whether listing members never ends, nor gives any.
+  var listStalls = false;
+
+  /// How many times the members were listed.
+  var listings = 0;
+
+  /// How many questions about standing were asked.
+  int get questions => _askedFor.values.fold(0, (a, b) => a + b);
+
+  /// Whether listing members gives them, then stalls, and never finishes
+  /// cancelling either.
+  var listHangs = false;
+
   @override
-  Stream<ConnectionKey> membersOf(EnsembleId ensemble) => listFails
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) {
+    listings++;
+    if (listHangs) {
+      final hanging = StreamController<ConnectionKey>(
+        onCancel: () => Completer<void>().future,
+      );
+      _members(ensemble).listen(hanging.add);
+      return hanging.stream;
+    }
+    if (!listStalls) return _members(ensemble);
+    final stalled = StreamController<ConnectionKey>();
+    _stalled.add(stalled);
+    return stalled.stream;
+  }
+
+  final _stalled = <StreamController<ConnectionKey>>[];
+
+  /// Ends every listing that stalled, and lists the members from now on.
+  void endStalls() {
+    listStalls = false;
+    for (final stalled in _stalled) {
+      unawaited(stalled.close());
+    }
+    _stalled.clear();
+  }
+
+  Stream<ConnectionKey> _members(EnsembleId ensemble) => listFails
       ? Stream.error(StateError('The app failed.'))
       : Stream.fromIterable([
           for (final MapEntry(:key, :value) in standings.entries)
@@ -39,8 +79,50 @@ final class TestPolicy implements ConnectionPolicy {
   var fails = false;
   var _asked = 0;
 
+  /// Whether the second answer for each key never comes, as from an app that
+  /// stalls once a call is proved.
+  var stallsSecond = false;
+  final _askedFor = <ConnectionKey, int>{};
+
+  /// Whether the second answer for each key is held until [releaseHeld],
+  /// though decided when asked, as from an app whose answer is out of date
+  /// once it comes.
+  var holdsSecond = false;
+  final _held = <(Completer<Standing>, Standing)>[];
+
+  /// Gives the answers held back.
+  void releaseHeld() {
+    for (final (waiting, standing) in _held) {
+      waiting.complete(standing);
+    }
+    _held.clear();
+  }
+
+  /// Keys whose answers never come.
+  final stalls = <ConnectionKey>{};
+
+  /// Whether the second answer for each key is an error thrown at once, not
+  /// a future that fails.
+  var throwsSecond = false;
+
   @override
-  Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) async {
+  Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) {
+    if (throwsSecond && (_askedFor[key] ?? 0) == 1) {
+      _askedFor[key] = 2;
+      throw StateError('The app failed at once.');
+    }
+    return _standingOf(ensemble, key);
+  }
+
+  Future<Standing> _standingOf(EnsembleId ensemble, ConnectionKey key) async {
+    final asked = _askedFor[key] = (_askedFor[key] ?? 0) + 1;
+    if (stalls.contains(key)) return Completer<Standing>().future;
+    if (stallsSecond && asked == 2) return Completer<Standing>().future;
+    if (holdsSecond && asked == 2) {
+      final waiting = Completer<Standing>();
+      _held.add((waiting, standings[(ensemble, key)] ?? Standing.stranger));
+      return waiting.future;
+    }
     final honest = this.honest;
     if (honest != null && ++_asked > honest) {
       if (fails) throw StateError('The app failed.');
@@ -69,8 +151,14 @@ final class Device {
   /// The port it announces.
   var port = 1;
 
+  /// How long opening a line from this device takes.
+  var dialTime = Duration.zero;
+
   /// Whether it takes calls: if not, a call to it can't open a line.
   var listening = true;
+
+  /// The errors from its app's policy that its manager reported.
+  final appErrors = <Object>[];
 
   /// Told each time this device opens a line.
   void Function()? onDial;
@@ -95,12 +183,14 @@ final class Device {
       engrams: () => engrams,
       policy: policy,
       onConnection: connections.add,
+      onAppError: (error, _) => appErrors.add(error),
       limits: limits,
       random: random ?? Random(1),
       connect: (address, port) async {
         final other = network[(address.address, port)];
         onDial?.call();
         dialled.add(address.address);
+        if (dialTime > Duration.zero) await Future<void>.delayed(dialTime);
         if (other == null || !other.listening) {
           return null;
         }

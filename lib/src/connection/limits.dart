@@ -29,6 +29,8 @@ final class ConnectionLimits {
     this.missTime = defaultMissTime,
     this.retryJitter = defaultRetryJitter,
     this.refreshInterval = defaultRefreshInterval,
+    this.unsentMessages = defaultUnsentMessages,
+    this.appQuestions = defaultAppQuestions,
   });
 
   /// The default for [unprovedCalls].
@@ -85,6 +87,12 @@ final class ConnectionLimits {
 
   /// The default for [refreshInterval].
   static const defaultRefreshInterval = Duration(hours: 1);
+
+  /// The default for [unsentMessages].
+  static const defaultUnsentMessages = 4;
+
+  /// The default for [appQuestions].
+  static const defaultAppQuestions = 16;
 
   /// Calls being answered whose callers have not yet proved themselves.
   final int unprovedCalls;
@@ -155,4 +163,16 @@ final class ConnectionLimits {
   /// How often every known address is tried again, for the members that
   /// aren't connected or remembered as not there.
   final Duration refreshInterval;
+
+  /// Messages one connection holds that haven't left yet, a ping among them
+  /// counting too. Past that, the app's send is refused until one leaves, so
+  /// a peer that stops reading can't make this device hold more. Pings go one
+  /// at a time, so at most one more is held.
+  final int unsentMessages;
+
+  /// Questions about calls the app hasn't answered yet, in each of the two
+  /// places that ask: while answering a knock, and when taking a proved call.
+  /// Those still waiting count after their call is given up, since the app's
+  /// work can't be stopped, and past this many, calls are refused at once.
+  final int appQuestions;
 }
