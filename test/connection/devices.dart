@@ -24,11 +24,17 @@ final class TestPolicy implements ConnectionPolicy {
   /// Whether listing members fails.
   var listFails = false;
 
+  /// How long listing each member takes.
+  var listDelay = Duration.zero;
+
   /// Whether listing members never ends, nor gives any.
   var listStalls = false;
 
   /// How many times the members were listed.
   var listings = 0;
+
+  /// How many questions about the standing of [key] were asked.
+  int askedAbout(ConnectionKey key) => _askedFor[key] ?? 0;
 
   /// How many questions about standing were asked.
   int get questions => _askedFor.values.fold(0, (a, b) => a + b);
@@ -47,6 +53,7 @@ final class TestPolicy implements ConnectionPolicy {
       _members(ensemble).listen(hanging.add);
       return hanging.stream;
     }
+    if (listDelay > Duration.zero) return _slowly(ensemble);
     if (!listStalls) return _members(ensemble);
     final stalled = StreamController<ConnectionKey>();
     _stalled.add(stalled);
@@ -62,6 +69,13 @@ final class TestPolicy implements ConnectionPolicy {
       unawaited(stalled.close());
     }
     _stalled.clear();
+  }
+
+  Stream<ConnectionKey> _slowly(EnsembleId ensemble) async* {
+    await for (final key in _members(ensemble)) {
+      await Future<void>.delayed(listDelay);
+      yield key;
+    }
   }
 
   Stream<ConnectionKey> _members(EnsembleId ensemble) => listFails
@@ -146,7 +160,8 @@ final class Device {
   late final ConnectionManager manager;
 
   /// The name it announces, which changes when it restarts.
-  var name = 'device';
+  var name = 'device ${_named++}';
+  static var _named = 0;
 
   /// The port it announces.
   var port = 1;
@@ -156,6 +171,10 @@ final class Device {
 
   /// Whether it takes calls: if not, a call to it can't open a line.
   var listening = true;
+
+  /// Whether it takes calls but never says a word, so each call to it runs
+  /// out of time.
+  var silent = false;
 
   /// The errors from its app's policy that its manager reported.
   final appErrors = <Object>[];
@@ -199,7 +218,7 @@ final class Device {
           second: other.address,
           latency: latency,
         );
-        other.manager.admit(theirs);
+        if (!other.silent) other.manager.admit(theirs);
         lines.add(mine);
         return mine;
       },

@@ -20,7 +20,10 @@ import 'limits.dart';
 import 'line.dart';
 import 'tcp.dart';
 
-/// The most connections one peer and ensemble may have open at once.
+/// The most connections one peer and ensemble may have open at once: one
+/// call each way, while the peer with the lower key settles which stays. For
+/// that, the other peer keeps at most one call of its own in progress to a
+/// member, even at a device announced at several addresses.
 const _perPair = 2;
 
 /// Opens a [Line] to [port] of [address], or returns null if it can't.
@@ -148,6 +151,11 @@ final class ConnectionManager implements CallAnswerer {
   final _roundAgain = <(InternetAddress, int)>{};
   // Known devices whose rounds wait for others to end.
   final _skipped = <(InternetAddress, int)>{};
+  // Members this device calls, where the other peer has the lower key and so
+  // chooses, with a call of this device's own in progress, and rounds that
+  // left them out for it, to run again once it ends.
+  final _ownCalls = <Member, int>{};
+  final _afterOwnCalls = <(InternetAddress, int)>{};
   // Counts changes of network: a knock that began before one is forgotten.
   var _network = 0;
   // Rounds paused until the knock budget for their address refills.
@@ -277,6 +285,7 @@ final class ConnectionManager implements CallAnswerer {
     _devices.clear();
     _paused.clear();
     _skipped.clear();
+    _afterOwnCalls.clear();
     _slots.sweep();
   }
 
@@ -397,6 +406,9 @@ final class ConnectionManager implements CallAnswerer {
     var answered = false;
     var reached = true;
     var busy = false;
+    // Whether members were left out for a call of this device's own already
+    // in progress to them, at another address.
+    var deferred = false;
     final members = _MemberCursor(
       _engrams(),
       _policy,
@@ -413,11 +425,26 @@ final class ConnectionManager implements CallAnswerer {
           break;
         }
         final batch = <KnockTarget>[];
-        bool wanted(KnockTarget t) =>
-            !isConnected(t.ensemble, t.remote) &&
-            !_misses.contains(address, port, (t.ensemble, t.remote)) &&
-            !_holds.contains((t.ensemble, t.remote)) &&
-            !batch.any((b) => b.ensemble == t.ensemble && b.remote == t.remote);
+        bool wanted(KnockTarget t) {
+          if (isConnected(t.ensemble, t.remote) ||
+              _misses.contains(address, port, (t.ensemble, t.remote)) ||
+              _holds.contains((t.ensemble, t.remote)) ||
+              batch.any(
+                (b) => b.ensemble == t.ensemble && b.remote == t.remote,
+              )) {
+            return false;
+          }
+          // Where the other peer chooses, one call of our own at a time, so
+          // that ours never fill the places the pair has before its call
+          // arrives. The lower key may call at every address: it closes the
+          // extra connections itself.
+          if (!_chooses(t) && _ownCalls.containsKey((t.ensemble, t.remote))) {
+            deferred = true;
+            return false;
+          }
+          return true;
+        }
+
         for (final target in carried) {
           if (wanted(target)) batch.add(target);
         }
@@ -435,8 +462,29 @@ final class ConnectionManager implements CallAnswerer {
           }
           continue;
         }
+        // Checked again with no wait before the knock is counted, since
+        // another round may have started a call to one of them while this one
+        // read the members.
+        final before = batch.length;
+        batch.removeWhere(
+          (t) => !_chooses(t) && _ownCalls.containsKey((t.ensemble, t.remote)),
+        );
+        if (batch.length < before) deferred = true;
+        if (batch.isEmpty) continue;
         knocked = true;
-        final result = await _knock(address, port, batch, holds);
+        final own = [
+          for (final t in batch)
+            if (!_chooses(t)) (t.ensemble, t.remote),
+        ];
+        for (final member in own) {
+          _ownCalls[member] = (_ownCalls[member] ?? 0) + 1;
+        }
+        final ({CallOutcome outcome, ProvedPeer? peer}) result;
+        try {
+          result = await _knock(address, port, batch, holds);
+        } finally {
+          _endOwnCalls(own);
+        }
         if (!holds()) break;
         switch (result.outcome) {
           case CallOutcome.unreachable:
@@ -469,6 +517,11 @@ final class ConnectionManager implements CallAnswerer {
     } finally {
       members.cancel();
       _inRound.remove(key);
+      if (deferred && holds()) {
+        _afterOwnCalls
+          ..removeWhere((waiting) => !_devices.containsKey(waiting))
+          ..add(key);
+      }
       if (!holds()) {
         // Whatever this round learned no longer holds.
       } else if (answered) {
@@ -480,6 +533,30 @@ final class ConnectionManager implements CallAnswerer {
       }
       if (_roundAgain.remove(key) && !busy) _askForRound(address, port);
       if (!busy) _startSkipped();
+    }
+  }
+
+  bool _chooses(KnockTarget target) =>
+      target.local.publicKey.compareTo(target.remote) < 0;
+
+  // Ends this device's own calls to [members]; rounds that left them out for
+  // those calls run again once none is left.
+  void _endOwnCalls(List<Member> members) {
+    for (final member in members) {
+      final left = _ownCalls[member]! - 1;
+      if (left == 0) {
+        _ownCalls.remove(member);
+      } else {
+        _ownCalls[member] = left;
+      }
+    }
+    if (members.isEmpty || _afterOwnCalls.isEmpty) return;
+    final waiting = [..._afterOwnCalls];
+    _afterOwnCalls.clear();
+    for (final (address, port) in waiting) {
+      // Not a new round but the rest of one, so the gap between rounds
+      // doesn't apply.
+      _askForRound(address, port, waited: true);
     }
   }
 

@@ -681,6 +681,196 @@ void main() {
     });
   });
 
+  group('two devices that each announce several addresses, and find each '
+      'other at all of them, keep one connection', () {
+    for (final lowerFirst in [true, false]) {
+      for (final addresses in [2, 3]) {
+        for (final gap in [0, 10, 40]) {
+          for (final apart in [0, 5, 30]) {
+            final who = lowerFirst ? 'lower' : 'higher';
+            test('$addresses addresses, the $who key first, the other $gap ms '
+                'later, addresses $apart ms apart', () {
+              fakeAsync((async) {
+                var a = device('10.0.0.1');
+                var b = device('10.0.0.2');
+                final aLower =
+                    a.keys[ensembles[0]]!.publicKey.compareTo(
+                      b.keys[ensembles[0]]!.publicKey,
+                    ) <
+                    0;
+                if (aLower != lowerFirst) (a, b) = (b, a);
+                befriend(a, b);
+                // Each is reachable at its own address, and at bridges'.
+                String alias(Device d, int i) =>
+                    i == 0 ? d.address : '172.${16 + i}.0.${d.address[7]}';
+                final network = {
+                  for (final d in [a, b])
+                    for (var i = 0; i < addresses; i++)
+                      (alias(d, i), d.port): d,
+                };
+                for (final d in [a, b]) {
+                  d.start(network, latency: const Duration(milliseconds: 5));
+                }
+                void discoverAll(Device at, Device other) {
+                  for (var i = 0; i < addresses; i++) {
+                    at.manager.discovered(
+                      CandidateFound(
+                        Candidate(
+                          name: other.name,
+                          address: InternetAddress(alias(other, i)),
+                          port: other.port,
+                        ),
+                      ),
+                    );
+                    async.elapse(Duration(milliseconds: apart));
+                  }
+                }
+
+                discoverAll(a, b);
+                async.elapse(Duration(milliseconds: gap));
+                discoverAll(b, a);
+                async.elapse(const Duration(seconds: 15));
+                for (final (x, y) in [(a, b), (b, a)]) {
+                  final open = x.openTo(y, ensembles[0]).toList();
+                  expect(open, hasLength(1));
+                  expect(open.single.isReady, isTrue);
+                }
+                a.manager.close();
+                b.manager.close();
+                async.flushMicrotasks();
+              });
+            });
+          }
+        }
+      }
+    }
+  });
+
+  test('a forged announcement under a device\'s name doesn\'t hold it up', () {
+    for (final lower in [true, false]) {
+      fakeAsync((async) {
+        var a = device('10.0.0.1');
+        var b = device('10.0.0.2');
+        final aLower =
+            a.keys[ensembles[0]]!.publicKey.compareTo(
+              b.keys[ensembles[0]]!.publicKey,
+            ) <
+            0;
+        if (aLower != lower) (a, b) = (b, a);
+        befriend(a, b);
+        // Silent forgeries under B's name, announced before B.
+        final forged = [
+          for (var i = 0; i < 4; i++) device('10.0.9.$i')..silent = true,
+        ];
+        startAll([a, b, ...forged]);
+        for (final f in forged) {
+          a.manager.discovered(
+            CandidateFound(
+              Candidate(
+                name: b.name,
+                address: InternetAddress(f.address),
+                port: f.port,
+              ),
+            ),
+          );
+        }
+        a.discover(b);
+        b.discover(a);
+        async.elapse(const Duration(seconds: 1));
+        expect(a.openTo(b, ensembles[0]), hasLength(1), reason: 'lower $lower');
+        a.manager.close();
+        b.manager.close();
+        async.flushMicrotasks();
+      });
+    }
+  });
+
+  test('two rounds that read the members slowly still make one call of our '
+      'own at a time', () {
+    fakeAsync((async) {
+      var a = device('10.0.0.1');
+      var b = device('10.0.0.2');
+      if (a.keys[ensembles[0]]!.publicKey.compareTo(
+            b.keys[ensembles[0]]!.publicKey,
+          ) <
+          0) {
+        (a, b) = (b, a);
+      }
+      // A has the higher key, so B chooses. A lists B, then a member on no
+      // device here, 10 ms apart, so each round has read B before either
+      // knocks.
+      befriend(a, b);
+      absentMembers(a, ensembles[0], 1);
+      a.policy.listDelay = const Duration(milliseconds: 10);
+      final network = {
+        (b.address, b.port): b,
+        ('172.17.0.2', b.port): b,
+        (a.address, a.port): a,
+      };
+      a.start(network);
+      b.start(network);
+      a.dialTime = const Duration(milliseconds: 100);
+      for (final address in [b.address, '172.17.0.2']) {
+        a.manager.discovered(
+          CandidateFound(
+            Candidate(
+              name: b.name,
+              address: InternetAddress(address),
+              port: b.port,
+            ),
+          ),
+        );
+      }
+      async.elapse(const Duration(seconds: 2));
+      // One call reached B, asked about at the knock and again once proved.
+      expect(b.policy.askedAbout(a.keys[ensembles[0]]!.publicKey), 2);
+      expect(a.openTo(b, ensembles[0]), hasLength(1));
+      a.manager.close();
+      b.manager.close();
+      async.flushMicrotasks();
+    });
+  });
+
+  test('a device found at two addresses is called at the second once the '
+      'first fails', () {
+    for (final lower in [true, false]) {
+      fakeAsync((async) {
+        var a = device('10.0.0.1');
+        var b = device('10.0.0.2');
+        final aLower =
+            a.keys[ensembles[0]]!.publicKey.compareTo(
+              b.keys[ensembles[0]]!.publicKey,
+            ) <
+            0;
+        if (aLower != lower) (a, b) = (b, a);
+        befriend(a, b);
+        startAll([a, b]);
+        a.dialled.clear();
+        // Opening a line takes a while, so the second round starts while the
+        // first call is still under way.
+        a.dialTime = const Duration(milliseconds: 100);
+        // Nobody listens at the first address.
+        for (final address in ['10.9.9.9', b.address]) {
+          a.manager.discovered(
+            CandidateFound(
+              Candidate(
+                name: b.name,
+                address: InternetAddress(address),
+                port: b.port,
+              ),
+            ),
+          );
+        }
+        async.elapse(const Duration(seconds: 1));
+        expect(a.dialled, ['10.9.9.9', b.address], reason: 'lower $lower');
+        expect(a.manager.places, 1, reason: 'lower $lower');
+        a.manager.close();
+        b.manager.close();
+        async.flushMicrotasks();
+      });
+    }
+  });
+
   test('two full devices take turns, so every engram is connected', () {
     fakeAsync((async) {
       // Scaled down: 6 engrams and 4 places, as 40 would be with 32.

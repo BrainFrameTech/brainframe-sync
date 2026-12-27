@@ -21,6 +21,21 @@ final class ConnectionKey implements Comparable<ConnectionKey> {
   /// The size of every key, in bytes.
   static const length = 32;
 
+  /// Reads a key written as [toString] writes it: 64 hexadecimal digits.
+  ///
+  /// Throws a [FormatException] for anything else.
+  factory ConnectionKey.parse(String hex) {
+    final digits = hex.trim();
+    if (digits.length != length * 2 ||
+        !RegExp(r'^[0-9a-fA-F]+$').hasMatch(digits)) {
+      throw const FormatException('A key is 64 hexadecimal digits.');
+    }
+    return ConnectionKey([
+      for (var i = 0; i < digits.length; i += 2)
+        int.parse(digits.substring(i, i + 2), radix: 16),
+    ]);
+  }
+
   /// The key itself, read-only.
   final Uint8List bytes;
 
