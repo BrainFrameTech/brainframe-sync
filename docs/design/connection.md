@@ -1,6 +1,7 @@
 # Connecting to a peer
 
-- **Status:** agreed on 2026-12-20
+- **Status:** agreed on 2026-12-20; how duplicates are settled (decision 6)
+  changed on 2026-12-22, to be reviewed
 - **Answers for the threat model:** T16, T41, T60 and N99, and part of N108, in
   brainframe's `docs/p2p-sync/`
 - **Leaves open:** N85 and N96 (joining), N90 (membership conflicts), N97 and
@@ -139,23 +140,42 @@ Two devices that share three engrams open three connections. Combining them
 would need a device-wide identity that links a person's engrams.
 
 Both devices discover each other, so both may call, often at the same moment.
-Anytype's two devices did so twice in 14 minutes. Two connections between the
-same two peers are settled like this:
+Anytype's two devices did so twice in 14 minutes.
 
-- **While both are new**, before either has carried a sync message, they keep
-  the one whose caller has the lower key. Both ends reach the same choice
-  without asking each other.
-- **Once one has carried a message**, it stays, and any new call between the
-  same two peers is refused. A new connection never replaces a working one: in
-  any-sync it does, so anyone holding a stolen key can push the real peer off.
-  Here, a stolen key can displace a connection only in its first moments.
+The first version let each end decide alone, keeping the connection whose caller
+had the lower key until one had carried a sync message. Building it showed that
+the two ends see the connections arrive in different orders, so each can keep a
+different one, and then the engram has none. So one end decides:
+
+- **The peer with the lower key chooses.** Keys are compared byte by byte,
+  first byte first, each read as unsigned. It keeps the first connection proved
+  at its end and sends "ready" on it at once. It closes any later one between
+  the same two peers without a word.
+- **The other peer waits for "ready"** before sending anything but pings, and
+  for no longer than 10 seconds. It never closes a connection for being a
+  duplicate, so the two ends can't keep different ones.
+- **A ready connection stays.** A new call between the same two peers never
+  replaces it. In any-sync it does, so anyone holding a stolen key can push the
+  real peer off. Here, a stolen key can't displace a working connection at all.
+- **Nothing depends on timing.** A call still on its way can't make the two
+  ends disagree, however the messages cross.
+
+"Lower" is only a tie-breaker that both ends work out alone. After the
+handshake each knows both public keys, and puts them in order the way a
+dictionary orders words, with each byte a number from 0 to 255 in place of a
+letter. A key starting `7f ff …` is lower than one starting `80 00 …`. Keys are
+random, so being lower carries no rank or trust, and a device has a different
+key in each engram, so it may choose in one and wait in another.
 
 A knock is answered for one engram only. A caller that shares more engrams
 with that device knocks again for the rest, leaving out the ones now connected.
 The answering side also skips an engram already connected to that caller, as
 it skips a stranger. Otherwise a knock that crosses a fresh connection, made the
 other way a moment before, would be answered for that engram, closed as a
-duplicate, and the engrams still missing would wait for the next round.
+duplicate, and the engrams still missing would wait for the next round. If
+every engram in the knock is connected, it answers one anyway, and that
+connection closes as a duplicate once proved. An honest caller whose targets
+were all connected from the other end meanwhile mustn't count as a failure.
 
 A peer never calls its own key, and refuses a call from it. It can reach itself
 through its own announcement, or a route that loops back.
@@ -221,6 +241,17 @@ The largest message on the wire is part of the protocol instead: 65,535 bytes,
 the Noise maximum, after a 2-byte length. Larger things are sent in pieces. A
 receiver that falls behind stops reading, so data never piles up in memory.
 
+Each message starts with a byte for its type, which is part of the protocol
+too: 0 for a ping, 1 for "ready", 2 for a sync message. A ping and "ready" carry
+nothing else, so the app's largest message is 65,534 bytes. Anything else ends
+the connection: an unknown type, "ready" from the higher key or sent twice, or a
+sync message before "ready".
+
+A connection sends a ping whenever it has sent nothing for 30 seconds, and is
+dropped once it has heard nothing for 90. The silence clock doesn't run while
+the app is slow to take a message. The fault is then this end's, and the other
+peer is held up by TCP instead.
+
 **Order matters.** A caller first gets one of the 16 places, and its 10 seconds
 start then. Only after that does it wait for the one handshake being computed.
 Syncthing computes its handshakes one at a time inside the loop that accepts
@@ -265,9 +296,26 @@ if that is over 5 minutes. Pings don't count as sync messages. Otherwise the
 new one is refused, and its caller tries again on its next round. Each device
 applies this to its own places.
 
+The 32 are places for a peer and ensemble, not connections. Two connections
+between the same two peers share one place while the duplicate is settled, so
+settling never needs a free place, even on a full device. An honest peer needs
+one each way at most, so a pair may have no more than two. Giving up a place
+closes every connection that shares it. A place whose connection isn't ready
+yet counts toward the 32, but can't be made to give up its place.
+
 A change in an engram without a place waits for its turn: with 40 engrams
 between two devices, at most a few rounds. What remains: if more than 32 engrams
 sync without pause, the rest wait until one goes quiet.
+
+**Still to decide, for calling out.** The connection manager answers calls,
+settles duplicates, takes turns at the 32 places and makes single calls. Rounds
+of calls come next, with the 4 in progress, the wait before calling again and
+its table of 256 addresses. Three things need deciding first:
+
+- what counts as a failed round when some knocks were answered
+- what resets the wait
+- what starts the next round for engrams still not connected, which turn-taking
+  depends on
 
 ### 10. Known addresses
 
@@ -341,9 +389,10 @@ the cost of emulation rather than the speed of the real device.
 - Sixteen silent callers can't stop a seventeenth from another address once a
   place frees up
 - A second connection between the same two peers doesn't close the first once
-  it has carried a message
+  it is ready, even from someone holding a stolen key
 - Two peers that call each other at the same moment keep the same connection,
-  close the other without a sync on it, and don't call again in a loop (N119)
+  close the other without a sync on it, and don't call again in a loop (N119),
+  whichever order their messages cross in
 - Each table kept per address stops at 256 addresses
 - Two devices that share more than 32 engrams sync every one of them, in turn
 - A knock that crosses a fresh connection is answered for an engram still

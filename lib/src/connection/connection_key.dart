@@ -9,7 +9,7 @@ import 'package:cryptography/cryptography.dart';
 /// The public half of a peer's connection key: who a peer is on the line.
 ///
 /// It is an X25519 key, separate from the key that signs records.
-final class ConnectionKey {
+final class ConnectionKey implements Comparable<ConnectionKey> {
   /// Copies [bytes], which must be [length] long.
   ConnectionKey(List<int> bytes)
     : bytes = Uint8List.fromList(bytes).asUnmodifiableView() {
@@ -35,6 +35,19 @@ final class ConnectionKey {
 
   @override
   int get hashCode => Object.hashAll(bytes);
+
+  /// Orders keys by their bytes, first byte first, each read as unsigned.
+  ///
+  /// Both ends of a connection must agree on which key is lower, so this
+  /// order is part of the protocol.
+  @override
+  int compareTo(ConnectionKey other) {
+    for (var i = 0; i < length; i++) {
+      final difference = bytes[i] - other.bytes[i];
+      if (difference != 0) return difference;
+    }
+    return 0;
+  }
 
   @override
   String toString() =>

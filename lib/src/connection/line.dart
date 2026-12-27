@@ -29,3 +29,12 @@ abstract interface class Line implements Sink<List<int>> {
   /// Ends the line at once, dropping anything not yet sent.
   void destroy();
 }
+
+/// Whatever answers the calls that arrive, such as a listener's.
+abstract interface class CallAnswerer {
+  /// Takes a call that has just arrived on [line].
+  void admit(Line line);
+
+  /// Stops answering, and ends every call not yet answered.
+  void close();
+}
