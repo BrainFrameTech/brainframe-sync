@@ -239,6 +239,14 @@ These are starting values, private to each device, so they can change freely.
 | Proved connections | 32 |
 | Silence before a proved connection is dropped | 90 seconds, with a ping every 30 |
 | Time without a sync message before a connection gives up its place | 5 minutes |
+| Messages waiting to leave on one connection | 4, then the app's send is refused |
+| Questions the app hasn't answered yet, those given up included | 16 while answering knocks, 16 for proved calls |
+| Time the app has to say whether a proved call may stay | 10 seconds |
+| Rounds of calls in progress | twice the addresses remembered |
+| Calls waiting for a turn to start | twice the addresses remembered, then refused |
+| Time the app has to give the next member when listing them | 10 seconds, then the list counts as ended |
+| Lists of members still being cancelled | 16, then no more are started |
+| Time the app has to confirm a member after membership changes | 10 seconds, then the connection closes |
 
 The largest message on the wire is part of the protocol instead: 65,535 bytes,
 the Noise maximum, after a 2-byte length. Larger things are sent in pieces. A
@@ -262,7 +270,37 @@ connections, so one slow caller holds up every other.
 
 Only the computing takes turns. Reading the knock and waiting for the proof
 don't, so a caller that sends nothing holds up nobody. If the app never answers
-about a caller, the turn passes on when that caller's 10 seconds end.
+about a caller, the turn passes on when that caller's 10 seconds end. The work
+given up stops at its next step, but the app's own work can't be stopped, so
+while 16 questions are still unanswered, knocks are refused rather than add to
+them.
+
+**A proved call holds no place while the app is asked again** whether it may
+stay. So that wait has its own limits: 10 seconds, and 16 at a time. A call
+that runs out of time is closed. A call is refused too if, while the app
+answers, its network changes, its device is lost, or the app says membership
+in its ensemble changed, since the answer may then be out of date.
+
+**What has stopped holding stops at once.** A round of calls ends as soon as
+the device it calls is lost, forgotten or replaced, or the network changes.
+Its waits for a turn end with it, and a call it has under way closes its line
+and records nothing. Rounds still ending count towards a limit of twice the
+addresses remembered; a device kept waiting by it gets its round when one ends.
+None waits long, since the app has 10 seconds to give each member it lists,
+and a round doesn't wait for the app to finish cancelling a list. A round kept
+from a turn because too many calls already wait gets its round once one
+starts. A round paused for the knock budget is forgotten with its device, and
+resumes if the budget forgets its address first.
+
+**When membership changes,** every connection in the ensemble is checked at
+once, and one the app doesn't confirm within 10 seconds is closed, so a slow
+answer about one member doesn't keep a removed one connected.
+
+**Errors from the app** end the call they came up in, and are handed back to
+the app rather than thrown where nothing listens.
+
+**A connection holds at most 4 messages waiting to leave,** plus one ping. A
+peer that stops reading then makes the app's sends fail, rather than pile up.
 
 Calls refused unread, because a limit is full, don't count as failures. Every
 other call that ends unproved does: a stranger, random bytes, a hang-up or a

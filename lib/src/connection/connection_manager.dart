@@ -34,6 +34,10 @@ enum CallOutcome {
   /// No line could be opened: nobody is listening there.
   unreachable,
 
+  /// Too many calls already wait for a turn to start. Rounds try again once
+  /// one does.
+  busy,
+
   /// Nobody there answered for any of the members called.
   unanswered,
 
@@ -65,21 +69,27 @@ enum _Registered { took, duplicate, full, refused }
 ///   connected nothing, a budget of failed knocks, and at most
 ///   [ConnectionLimits.callsInProgress] calls at once.
 ///
-/// The app is handed each connection once it is ready.
+/// The app is handed each connection once it is ready. Errors from the app's
+/// policy end the call they came up in, and are handed back to the app.
 final class ConnectionManager implements CallAnswerer {
   /// Keeps connections for this device's [engrams], letting in whom the
   /// [policy] allows, and hands each to `onConnection` once it is ready.
+  /// Errors from the [policy] go to `onAppError`.
   ConnectionManager({
     required Iterable<LocalEngram> Function() engrams,
     required ConnectionPolicy policy,
     required this._onConnection,
+    required this._onAppError,
     this.limits = const ConnectionLimits(),
     Connect? connect,
     Random? random,
   }) : _engrams = engrams,
        _policy = policy,
        _random = random ?? Random(),
-       _slots = Slots(limits.callsInProgress),
+       _slots = Slots(
+         limits.callsInProgress,
+         mostWaiting: 2 * limits.addressesRemembered,
+       ),
        _connect =
            connect ??
            ((address, port) =>
@@ -93,11 +103,11 @@ final class ConnectionManager implements CallAnswerer {
         _askForRound(known, port);
       }
     });
-    _waits = WaitTable(limits, (address, ports) {
-      for (final port in ports) {
-        _askForRound(address, port);
-      }
-    });
+    // Once the wait is over, every device known at the address gets a round.
+    _waits = WaitTable(
+      limits,
+      (address) => _callAgainAt(address, waited: true),
+    );
     _refresh = Timer.periodic(limits.refreshInterval, (_) {
       for (final (address, port) in [..._devices.keys]) {
         _askForRound(address, port);
@@ -110,6 +120,7 @@ final class ConnectionManager implements CallAnswerer {
           unawaited(_register(call.peer, call.line, call.input)),
       limits: limits,
       connected: isConnected,
+      onAppError: _onAppError,
     );
   }
 
@@ -119,6 +130,9 @@ final class ConnectionManager implements CallAnswerer {
   final Iterable<LocalEngram> Function() _engrams;
   final ConnectionPolicy _policy;
   final void Function(Connection) _onConnection;
+  final void Function(Object error, StackTrace stack) _onAppError;
+  // Cancellations of the app's member listings not yet done.
+  final _cancelling = _Count();
   final Connect _connect;
   final Random _random;
   final Slots _slots;
@@ -132,11 +146,19 @@ final class ConnectionManager implements CallAnswerer {
   final _devices = <(InternetAddress, int), String>{};
   final _inRound = <(InternetAddress, int)>{};
   final _roundAgain = <(InternetAddress, int)>{};
+  // Known devices whose rounds wait for others to end.
+  final _skipped = <(InternetAddress, int)>{};
   // Counts changes of network: a knock that began before one is forgotten.
   var _network = 0;
   // Rounds paused until the knock budget for their address refills.
   final _paused = <(InternetAddress, int)>{};
   final _byPair = <(EnsembleId, ConnectionKey), List<Connection>>{};
+  // Proved calls whose standing the app is being asked for, and how many of
+  // its answers are awaited, those given up included.
+  final _registering = <Line, EnsembleId>{};
+  // Of those, the ones in an ensemble whose membership changed meanwhile.
+  final _stale = <Line>{};
+  var _asking = 0;
   var _count = 0;
   var _stamp = 0;
   var _closed = false;
@@ -146,6 +168,20 @@ final class ConnectionManager implements CallAnswerer {
 
   /// How many places are taken: peers and ensembles with a connection open.
   int get places => _byPair.length;
+
+  /// How many proved calls are waiting for the app to say whether they may
+  /// stay.
+  int get beingChecked => _registering.length;
+
+  /// How many rounds are paused until the knock budget for their address
+  /// refills.
+  int get pausedRounds => _paused.length;
+
+  /// How many rounds of calls are in progress, those still ending included.
+  int get rounds => _inRound.length;
+
+  /// How many calls wait for a turn to start.
+  int get waitingToCall => _slots.waiting;
 
   /// How many calls this device is making now.
   int get calling => _slots.taken(limits.callsInProgress);
@@ -174,12 +210,21 @@ final class ConnectionManager implements CallAnswerer {
   /// Calls the [targets] at [port] of [address] once, leaving out any already
   /// connected, within the limit of calls in progress.
   ///
-  /// Rounds use this too. Calling it directly skips their other limits.
+  /// Rounds use this too. Calling it directly skips their other limits. A
+  /// change of network while it waits or calls gives it up.
   Future<CallOutcome> call({
     required InternetAddress address,
     required int port,
     required Iterable<KnockTarget> targets,
-  }) async => (await _knock(address, port, targets)).outcome;
+  }) async {
+    final network = _network;
+    return (await _knock(
+      address,
+      port,
+      targets,
+      () => !_closed && network == _network,
+    )).outcome;
+  }
 
   /// Takes what discovery reports: a device found starts a round, and one
   /// announced under a new name at the same address and port is a different
@@ -206,6 +251,9 @@ final class ConnectionManager implements CallAnswerer {
       case CandidateLost():
         if (_devices[key] == name) _devices.remove(key);
     }
+    _paused.removeWhere((paused) => !_devices.containsKey(paused));
+    // Rounds for devices forgotten, lost or replaced stop waiting for a turn.
+    _slots.sweep();
   }
 
   /// The app has something to send in [ensemble]: its members are called at
@@ -228,23 +276,56 @@ final class ConnectionManager implements CallAnswerer {
     _holds.clear();
     _devices.clear();
     _paused.clear();
+    _skipped.clear();
+    _slots.sweep();
   }
 
   /// Asks the app again about every connection in [ensemble], and closes
   /// those to anyone who is now a stranger, such as a removed member.
+  ///
+  /// The connections are asked about all at once, and one the app doesn't
+  /// answer about within [ConnectionLimits.handshakeTime], or can't be asked
+  /// about because [ConnectionLimits.appQuestions] answers are still awaited,
+  /// is closed too. Errors from the app close the connection and pass on.
   Future<void> membershipChanged(EnsembleId ensemble) async {
+    for (final MapEntry(key: line, value: inEnsemble) in _registering.entries) {
+      if (inEnsemble == ensemble) _stale.add(line);
+    }
     final inEnsemble = [
       for (final MapEntry(:key, :value) in _byPair.entries)
         if (key.$1 == ensemble) ...value,
     ];
-    for (final connection in inEnsemble) {
-      final standing = await _policy.standingOf(ensemble, connection.remote);
-      if (standing == Standing.stranger) {
-        connection.close();
-      } else {
-        connection.standing = standing;
-      }
-    }
+    await Future.wait([
+      for (final connection in inEnsemble)
+        () async {
+          final Standing? standing;
+          try {
+            standing = await _ask(ensemble, connection.remote);
+          } catch (_) {
+            connection.close();
+            rethrow;
+          }
+          if (standing == null || standing == Standing.stranger) {
+            connection.close();
+          } else {
+            connection.standing = standing;
+          }
+        }(),
+    ]);
+  }
+
+  /// Asks the app for the standing of [key] in [ensemble], counting the
+  /// question until the app answers, even once given up. Returns null if the
+  /// app takes longer than [ConnectionLimits.handshakeTime], or if too many
+  /// answers are awaited to ask.
+  Future<Standing?> _ask(EnsembleId ensemble, ConnectionKey key) {
+    if (_asking >= limits.appQuestions) return Future.value();
+    _asking++;
+    // Future.sync, so that an app that throws at once is counted out too.
+    return Future.sync(() => _policy.standingOf(ensemble, key))
+        .then<Standing?>((standing) => standing)
+        .whenComplete(() => _asking--)
+        .timeout(limits.handshakeTime, onTimeout: () => null);
   }
 
   /// Stops answering and calling, and closes every connection.
@@ -255,6 +336,11 @@ final class ConnectionManager implements CallAnswerer {
     _refresh.cancel();
     networkChanged();
     _slots.releaseAll();
+    for (final line in [..._registering.keys]) {
+      line.destroy();
+    }
+    _registering.clear();
+    _stale.clear();
     for (final connection in [
       for (final connections in _byPair.values) ...connections,
     ]) {
@@ -262,21 +348,30 @@ final class ConnectionManager implements CallAnswerer {
     }
   }
 
-  void _askForRound(InternetAddress address, int port) {
+  void _askForRound(InternetAddress address, int port, {bool waited = false}) {
     if (_closed || !_devices.containsKey((address, port))) return;
     final key = (address, port);
     if (_inRound.contains(key)) {
       _roundAgain.add(key);
-    } else if (_paused.contains(key) || !_waits.mayStart(address)) {
-      _waits.ask(address, port);
+    } else if (_inRound.length >= 2 * limits.addressesRemembered) {
+      // At most that many devices are known, so the rest are rounds for
+      // devices since forgotten, still ending: those waiting for a turn stop
+      // at once, the others once their call or the app's answer is done. This
+      // one starts when one of them ends.
+      _skipped
+        ..removeWhere((skipped) => !_devices.containsKey(skipped))
+        ..add(key);
+    } else if (_paused.contains(key) ||
+        (!waited && !_waits.mayStart(address))) {
+      _waits.ask(address);
     } else {
       unawaited(_round(address, port));
     }
   }
 
-  void _callAgainAt(InternetAddress address) {
+  void _callAgainAt(InternetAddress address, {bool waited = false}) {
     for (final (known, port) in [..._devices.keys]) {
-      if (known == address) _askForRound(known, port);
+      if (known == address) _askForRound(known, port, waited: waited);
     }
   }
 
@@ -288,18 +383,30 @@ final class ConnectionManager implements CallAnswerer {
 
   /// One round to [port] of [address]: knocks, one at a time, until every
   /// member not yet connected, missed or held back has been tried.
+  ///
+  /// It stops as soon as it no longer holds: when the manager closes, the
+  /// network changes, or the device there is lost, forgotten or replaced.
   Future<void> _round(InternetAddress address, int port) async {
     final key = (address, port);
     final network = _network;
+    final name = _devices[key];
+    bool holds() => !_closed && network == _network && _devices[key] == name;
     _inRound.add(key);
     _waits.started(address);
     var knocked = false;
     var answered = false;
     var reached = true;
-    final members = _MemberCursor(_engrams(), _policy);
+    var busy = false;
+    final members = _MemberCursor(
+      _engrams(),
+      _policy,
+      limits.handshakeTime,
+      _cancelling,
+      limits.appQuestions,
+    );
     final carried = <KnockTarget>[];
     try {
-      while (!_closed && network == _network) {
+      while (holds()) {
         if (_budget.isSpent(address)) {
           // Paused, not failed: the rest wait until the budget refills.
           _paused.add(key);
@@ -317,10 +424,10 @@ final class ConnectionManager implements CallAnswerer {
         carried.clear();
         while (batch.length < knockSlots) {
           final next = await members.next();
-          if (next == null) break;
+          if (next == null || !holds()) break;
           if (wanted(next)) batch.add(next);
         }
-        if (batch.isEmpty) break;
+        if (batch.isEmpty || !holds()) break;
         if (places >= limits.places && !_hasIdlePlace()) {
           // Every place is busy: try again once one may have gone idle.
           for (final t in batch) {
@@ -329,8 +436,8 @@ final class ConnectionManager implements CallAnswerer {
           continue;
         }
         knocked = true;
-        final result = await _knock(address, port, batch);
-        if (_closed || network != _network) break;
+        final result = await _knock(address, port, batch, holds);
+        if (!holds()) break;
         switch (result.outcome) {
           case CallOutcome.unreachable:
             reached = false;
@@ -349,16 +456,20 @@ final class ConnectionManager implements CallAnswerer {
                 (t) => t.ensemble != peer.ensemble || t.remote != peer.remote,
               ),
             );
+          case CallOutcome.busy:
+            // Too many calls wait for a turn: this round waits for one of
+            // them to start, and nothing is learned.
+            busy = true;
+            _skipped.add(key);
           case CallOutcome.nothingToCall:
             break;
         }
-        if (!reached) break;
+        if (!reached || busy) break;
       }
     } finally {
-      await members.cancel();
+      members.cancel();
       _inRound.remove(key);
-      final current = !_closed && network == _network;
-      if (!current) {
+      if (!holds()) {
         // Whatever this round learned no longer holds.
       } else if (answered) {
         _waits.reset(address);
@@ -367,7 +478,18 @@ final class ConnectionManager implements CallAnswerer {
         // connected, aren't a failure: the device is there, and answering.
         _waits.failed(address);
       }
-      if (_roundAgain.remove(key)) _askForRound(address, port);
+      if (_roundAgain.remove(key) && !busy) _askForRound(address, port);
+      if (!busy) _startSkipped();
+    }
+  }
+
+  /// Starts the round of the first device still known that waits for one.
+  void _startSkipped() {
+    for (final key in [..._skipped]) {
+      _skipped.remove(key);
+      if (!_devices.containsKey(key)) continue;
+      _askForRound(key.$1, key.$2);
+      return;
     }
   }
 
@@ -383,54 +505,87 @@ final class ConnectionManager implements CallAnswerer {
     InternetAddress address,
     int port,
     Iterable<KnockTarget> targets,
+    bool Function() holds,
   ) async {
+    const nothing = (outcome: CallOutcome.nothingToCall, peer: null);
     final missing = [
       for (final target in targets)
         if (!isConnected(target.ensemble, target.remote)) target,
     ];
-    if (_closed || missing.isEmpty) {
-      return (outcome: CallOutcome.nothingToCall, peer: null);
-    }
-    await _slots.take();
+    if (missing.isEmpty || !holds()) return nothing;
+    if (!_slots.mayWait) return (outcome: CallOutcome.busy, peer: null);
+    if (!await _slots.take(holds)) return nothing;
     try {
-      if (_closed) return (outcome: CallOutcome.nothingToCall, peer: null);
+      // Each wait is a chance for the call to stop holding: then whatever it
+      // opened is closed, and it learns nothing.
+      if (!holds()) return nothing;
       final line = await _connect(address, port);
+      if (!holds()) {
+        line?.destroy();
+        return nothing;
+      }
       if (line == null) return (outcome: CallOutcome.unreachable, peer: null);
       final placed = await callOver(
         line,
         targets: missing,
         timeout: limits.handshakeTime,
       );
+      if (!holds()) {
+        line.destroy();
+        return nothing;
+      }
       if (placed == null) return (outcome: CallOutcome.unanswered, peer: null);
       final peer = placed.peer;
-      final network = _network;
-      if (await _register(peer, placed.line, placed.input) ==
+      if (await _register(peer, placed.line, placed.input, holds) ==
               _Registered.full &&
-          network == _network) {
+          holds()) {
         _holds.add((peer.ensemble, peer.remote), address, _retryDelay());
       }
       return (outcome: CallOutcome.answered, peer: peer);
     } finally {
       _slots.give();
+      _startSkipped();
     }
   }
 
+  /// Asks the app again about a proved call, and takes it if it may stay.
+  ///
+  /// While the app answers, the line holds no place, so it is bounded on its
+  /// own: the app has [ConnectionLimits.handshakeTime] to answer, and at most
+  /// [ConnectionLimits.appQuestions] answers may be awaited, those given up
+  /// included.
   Future<_Registered> _register(
     ProvedPeer peer,
     Line line,
-    ByteReader input,
-  ) async {
+    ByteReader input, [
+    bool Function()? holds,
+  ]) async {
+    if (_closed || _asking >= limits.appQuestions) {
+      line.destroy();
+      return _Registered.refused;
+    }
+    _registering[line] = peer.ensemble;
     final Standing standing;
     try {
       // Asked again: the answer may have changed since the knock was read.
-      standing = await _policy.standingOf(peer.ensemble, peer.remote);
-    } catch (_) {
+      standing = await _ask(peer.ensemble, peer.remote) ?? Standing.stranger;
+    } catch (error, stack) {
+      _registering.remove(line);
+      _stale.remove(line);
       line.destroy();
-      rethrow;
+      _onAppError(error, stack);
+      return _Registered.refused;
     }
     // Nothing below waits, so no other call can slip in between the checks
     // and taking the place.
-    if (_closed ||
+    // Refused if closed meanwhile, if the call no longer holds, or if the
+    // app said membership changed while it answered, since the answer may
+    // be from before.
+    final stale = _stale.remove(line);
+    if (_registering.remove(line) == null ||
+        stale ||
+        !(holds?.call() ?? true) ||
+        _closed ||
         standing == Standing.stranger ||
         !_engrams().any(
           (engram) =>
@@ -520,16 +675,32 @@ final class ConnectionManager implements CallAnswerer {
 /// Every member of every engram here, but this device's own keys, read from
 /// the app a few at a time.
 final class _MemberCursor {
-  _MemberCursor(Iterable<LocalEngram> engrams, this._policy)
-    : _engrams = engrams.iterator;
+  _MemberCursor(
+    Iterable<LocalEngram> engrams,
+    this._policy,
+    this._patience,
+    this._cancelling,
+    this._mostCancelling,
+  ) : _engrams = engrams.iterator;
 
   final Iterator<LocalEngram> _engrams;
   final ConnectionPolicy _policy;
+
+  // How long the app may take to give the next member, before the listing
+  // counts as ended.
+  final Duration _patience;
+
+  // Cancellations not yet done, for all cursors. While there are too many,
+  // no more listings start, since the app's work can't be stopped.
+  final _Count _cancelling;
+  final int _mostCancelling;
+
   LocalEngram? _engram;
+  // The current listing, while it may still give members.
   StreamIterator<ConnectionKey>? _members;
 
   /// The next member, or null once there are no more, or once the app fails
-  /// to list them.
+  /// to list them or takes too long.
   Future<KnockTarget?> next() async {
     while (true) {
       final members = _members;
@@ -541,9 +712,8 @@ final class _MemberCursor {
           return (ensemble: engram.ensemble, local: engram.key, remote: remote);
         }
       }
-      if (!_engrams.moveNext()) {
+      if (!_engrams.moveNext() || _cancelling.value >= _mostCancelling) {
         _engram = null;
-        _members = null;
         return null;
       }
       _engram = _engrams.current;
@@ -551,14 +721,48 @@ final class _MemberCursor {
     }
   }
 
-  static Future<bool> _moveNext(StreamIterator<ConnectionKey> members) async {
+  // The next member of the listing, if any. A listing that ends by itself
+  // needs no cancelling; one that fails or stalls is cancelled.
+  Future<bool> _moveNext(StreamIterator<ConnectionKey> members) async {
+    var more = false;
+    var ended = true;
     try {
-      return await members.moveNext();
+      more = await members.moveNext().timeout(
+        _patience,
+        onTimeout: () {
+          ended = false;
+          return false;
+        },
+      );
     } on Object {
-      return false;
+      ended = false;
     }
+    if (!more) {
+      _members = null;
+      if (!ended) _cancel(members);
+    }
+    return more;
   }
 
-  /// Stops reading.
-  Future<void> cancel() async => _members?.cancel();
+  // Cancels a listing without waiting for the app, counting it until done.
+  void _cancel(StreamIterator<ConnectionKey> members) {
+    _cancelling.value++;
+    unawaited(
+      Future.sync(
+        members.cancel,
+      ).catchError((Object _) {}).whenComplete(() => _cancelling.value--),
+    );
+  }
+
+  /// Stops reading, without waiting for the app.
+  void cancel() {
+    final members = _members;
+    _members = null;
+    _engram = null;
+    if (members != null) _cancel(members);
+  }
+}
+
+final class _Count {
+  var value = 0;
 }

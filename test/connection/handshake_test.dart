@@ -32,6 +32,19 @@ final class _Policy implements ConnectionPolicy {
   }
 }
 
+/// A policy whose first answer comes only after the call is given up.
+final class _GivingUp extends _Policy {
+  _GivingUp(this._givenUp, super.standings);
+
+  final Completer<void> _givenUp;
+
+  @override
+  Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) async {
+    if (!_givenUp.isCompleted) _givenUp.complete();
+    return super.standingOf(ensemble, key);
+  }
+}
+
 /// One direction of a connection, which remembers everything sent on it.
 final class _Pipe implements Sink<List<int>> {
   final _controller = StreamController<List<int>>();
@@ -308,6 +321,24 @@ void main() {
       expect(calling!.ensemble, ensemble);
       expect(answering!.peer.ensemble, ensemble);
       expect(toCaller.sent, hasLength(answerLength));
+    });
+
+    test('stops asking once the call is given up', () async {
+      final givenUp = Completer<void>();
+      final policy = _GivingUp(givenUp, {
+        (other, callerThere.publicKey): Standing.member,
+      });
+      unawaited(call(targets: both()));
+      final answering = await answerCall(
+        input: toPeer.reader,
+        output: toCaller,
+        engrams: engrams,
+        policy: policy,
+        givenUp: givenUp.future,
+      );
+      expect(answering, isNull);
+      expect(policy.askedAbout, [(ensemble, caller.publicKey)]);
+      expect(toCaller.sent, isEmpty);
     });
 
     test('where the peer shares only a later one', () async {

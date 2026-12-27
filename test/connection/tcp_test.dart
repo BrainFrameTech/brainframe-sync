@@ -51,6 +51,7 @@ void main() {
     doorkeeper = Doorkeeper(
       engrams: () => [(ensemble: ensemble, key: peer)],
       policy: _Members({caller.publicKey}),
+      onAppError: Error.throwWithStackTrace,
       onAnswered: answered.add,
     );
     listener = await CallListener.bind(answerer: doorkeeper, address: loopback);
@@ -179,6 +180,7 @@ void main() {
     final answering = ConnectionManager(
       engrams: () => [(ensemble: ensemble, key: peer)],
       policy: _Members({caller.publicKey}),
+      onAppError: Error.throwWithStackTrace,
       onConnection: theirs.complete,
     );
     final managerListener = await CallListener.bind(
@@ -189,6 +191,7 @@ void main() {
     final calling = ConnectionManager(
       engrams: () => [(ensemble: ensemble, key: caller)],
       policy: _Members({peer.publicKey}),
+      onAppError: Error.throwWithStackTrace,
       onConnection: mine.complete,
     );
     expect(
@@ -218,6 +221,7 @@ void main() {
     final calling = ConnectionManager(
       engrams: () => [(ensemble: ensemble, key: caller)],
       policy: _Members({peer.publicKey}),
+      onAppError: Error.throwWithStackTrace,
       onConnection: (_) => fail('no connection expected'),
     );
     final targets = [

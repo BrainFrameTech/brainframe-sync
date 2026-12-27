@@ -39,7 +39,7 @@ void main() {
   test('waits stop at the limit, the oldest dropped first', () {
     fakeAsync((async) {
       final opened = <InternetAddress>[];
-      final waits = WaitTable(limits, (a, _) => opened.add(a));
+      final waits = WaitTable(limits, opened.add);
       for (var i = 0; i < 5; i++) {
         waits
           ..started(address(i))
@@ -65,8 +65,10 @@ void main() {
       }
       expect(budget.isSpent(address(0)), isFalse);
       expect(budget.isSpent(address(4)), isTrue);
+      // Those forgotten count as refilled at once.
+      expect(refilled, [address(0), address(1)]);
       async.elapse(const Duration(minutes: 1));
-      expect(refilled, [address(2), address(3), address(4)]);
+      expect(refilled, [for (var i = 0; i < 5; i++) address(i)]);
       expect(budget.isSpent(address(4)), isFalse);
     });
   });
@@ -85,13 +87,51 @@ void main() {
     });
   });
 
+  test('a waiter that no longer wants a turn is let go, and skipped', () {
+    fakeAsync((async) {
+      final slots = Slots(1, mostWaiting: 2);
+      var wanted = true;
+      final got = <bool>[];
+      slots.take(() => true);
+      slots.take(() => wanted).then(got.add);
+      slots.take(() => true).then(got.add);
+      async.flushMicrotasks();
+      expect(slots.waiting, 2);
+      // Given back, the turn skips the waiter that no longer wants one.
+      wanted = false;
+      slots.give();
+      async.flushMicrotasks();
+      expect(got, [false, true]);
+      expect(slots.waiting, 0);
+      slots.take(() => false).then(got.add);
+      async.flushMicrotasks();
+      expect(got, [false, true, false]);
+    });
+  });
+
+  test('a sweep lets go only those who no longer want a turn', () {
+    fakeAsync((async) {
+      final slots = Slots(1, mostWaiting: 2);
+      var wanted = true;
+      final got = <bool>[];
+      slots.take(() => true);
+      slots.take(() => wanted).then(got.add);
+      slots.take(() => true).then(got.add);
+      wanted = false;
+      slots.sweep();
+      async.flushMicrotasks();
+      expect(got, [false]);
+      expect(slots.waiting, 1);
+    });
+  });
+
   test('turns are given in the order asked, and all at once on closing', () {
     fakeAsync((async) {
-      final slots = Slots(1);
+      final slots = Slots(1, mostWaiting: 2);
       final order = <int>[];
-      slots.take().then((_) => order.add(0));
-      slots.take().then((_) => order.add(1));
-      slots.take().then((_) => order.add(2));
+      slots.take(() => true).then((_) => order.add(0));
+      slots.take(() => true).then((_) => order.add(1));
+      slots.take(() => true).then((_) => order.add(2));
       async.flushMicrotasks();
       expect(order, [0]);
       expect(slots.taken(1), 1);

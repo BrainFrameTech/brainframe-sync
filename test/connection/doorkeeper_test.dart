@@ -59,6 +59,7 @@ void main() {
     engrams: () => [(ensemble: ensemble, key: peer)],
     policy: policy,
     onAnswered: answered.add,
+    onAppError: Error.throwWithStackTrace,
   );
 
   setUp(() async {
@@ -256,6 +257,33 @@ void main() {
     },
   );
 
+  test('at most 16 questions to the app are left waiting, those given up '
+      'included', () {
+    fakeAsync((async) {
+      policy.held.add(callers[0].publicKey);
+      for (var i = 0; i < 20; i++) {
+        arrive('10.0.$i.1', from: callers[0]);
+        async.elapse(const Duration(seconds: 10));
+      }
+      expect(policy._waiting, hasLength(16));
+
+      // A member is refused too, until the app answers.
+      final (_, refused) = arrive('10.1.0.1', from: callers[1]);
+      ProvedPeer? proved;
+      refused!.then((p) => proved = p);
+      async.elapse(const Duration(seconds: 10));
+      expect(proved, isNull);
+      expect(policy._waiting, hasLength(16));
+
+      policy.release();
+      async.flushMicrotasks();
+      final (_, calling) = arrive('10.1.0.2', from: callers[1]);
+      calling!.then((p) => proved = p);
+      async.flushMicrotasks();
+      expect(proved, isNotNull);
+    });
+  });
+
   test('closing ends every unproved call and leaves no timers', () {
     fakeAsync((async) {
       final waiting = [for (var i = 0; i < 3; i++) arrive('10.0.0.$i').$1];
@@ -272,29 +300,28 @@ void main() {
   });
 
   test("an error from the app's policy fails the call and is reported", () {
-    final errors = <Object>[];
-    runZonedGuarded(() {
-      fakeAsync((async) {
-        final failing = Doorkeeper(
-          engrams: () => [(ensemble: ensemble, key: peer)],
-          policy: _Failing(),
-          onAnswered: answered.add,
-        );
-        final line = FakeLine('10.0.0.1');
-        failing.admit(line);
-        callPeer(
-          input: line.replies,
-          output: _Sender(line),
-          targets: [
-            (ensemble: ensemble, local: callers[0], remote: peer.publicKey),
-          ],
-        );
-        async.flushMicrotasks();
-        expect(line.destroyed, isTrue);
-        expect(failing.unproved, 0);
-      });
-    }, (error, _) => errors.add(error));
-    expect(errors, [isA<_AppBug>()]);
+    fakeAsync((async) {
+      final errors = <Object>[];
+      final failing = Doorkeeper(
+        engrams: () => [(ensemble: ensemble, key: peer)],
+        policy: _Failing(),
+        onAnswered: answered.add,
+        onAppError: (error, _) => errors.add(error),
+      );
+      final line = FakeLine('10.0.0.1');
+      failing.admit(line);
+      callPeer(
+        input: line.replies,
+        output: _Sender(line),
+        targets: [
+          (ensemble: ensemble, local: callers[0], remote: peer.publicKey),
+        ],
+      );
+      async.flushMicrotasks();
+      expect(line.destroyed, isTrue);
+      expect(failing.unproved, 0);
+      expect(errors, [isA<_AppBug>()]);
+    });
   });
 }
 

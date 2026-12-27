@@ -131,7 +131,7 @@ final class WaitTable {
   WaitTable(this._limits, this._onOpen);
 
   final ConnectionLimits _limits;
-  final void Function(InternetAddress address, Set<int> ports) _onOpen;
+  final void Function(InternetAddress address) _onOpen;
   final _entries = <InternetAddress, _Wait>{};
 
   /// How many addresses have a wait.
@@ -141,9 +141,9 @@ final class WaitTable {
   bool mayStart(InternetAddress address) =>
       !(_entries[address]?.isActive ?? false);
 
-  /// Asks for a round to [port] of [address] once the wait is over.
-  void ask(InternetAddress address, int port) =>
-      _entry(address).asked.add(port);
+  /// Asks for rounds to [address] once the wait is over, to the devices
+  /// known there then.
+  void ask(InternetAddress address) => _entry(address).asked = true;
 
   /// A round to [address] is starting, so no other may for a while.
   void started(InternetAddress address) {
@@ -196,10 +196,10 @@ final class WaitTable {
   void _open(InternetAddress address) {
     final wait = _entries[address];
     if (wait == null || wait.isActive) return;
-    final asked = {...wait.asked};
-    wait.asked.clear();
+    final asked = wait.asked;
+    wait.asked = false;
     if (wait.failures == 0) _entries.remove(address);
-    if (asked.isNotEmpty) _onOpen(address, asked);
+    if (asked) _onOpen(address);
   }
 }
 
@@ -207,7 +207,7 @@ final class _Wait {
   Timer? gap;
   Timer? backoff;
   var failures = 0;
-  final asked = <int>{};
+  var asked = false;
 
   bool get isActive => (gap?.isActive ?? false) || (backoff?.isActive ?? false);
 
@@ -238,8 +238,10 @@ final class KnockBudget {
       _counts[address] = (count: known.count + 1, window: known.window);
       return;
     }
+    InternetAddress? forgotten;
     if (_counts.length >= _limits.addressesRemembered) {
-      _counts.remove(_counts.keys.first)!.window.cancel();
+      forgotten = _counts.keys.first;
+      _counts.remove(forgotten)!.window.cancel();
     }
     _counts[address] = (
       count: 1,
@@ -248,6 +250,8 @@ final class KnockBudget {
         _onRefilled(address);
       }),
     );
+    // Forgotten, its count is as good as refilled.
+    if (forgotten != null) _onRefilled(forgotten);
   }
 
   /// Forgets everything.
@@ -261,39 +265,70 @@ final class KnockBudget {
 
 /// A fixed number of turns, taken in the order asked.
 final class Slots {
-  /// [count] turns.
-  Slots(this._free);
+  /// [count] turns, with at most [mostWaiting] waiting for one.
+  Slots(this._free, {required this.mostWaiting});
+
+  /// The most that may wait for a turn. Past that, more are refused.
+  final int mostWaiting;
 
   int _free;
-  final _waiting = Queue<Completer<void>>();
+  final _waiting = Queue<({Completer<bool> turn, bool Function() wanted})>();
 
   /// How many turns are taken.
   int taken(int count) => count - _free;
 
-  /// Waits for a turn.
-  Future<void> take() {
+  /// How many wait for a turn.
+  int get waiting => _waiting.length;
+
+  /// Whether a turn may be asked for now without being refused.
+  bool get mayWait {
+    if (_free > 0) return true;
+    sweep();
+    return _waiting.length < mostWaiting;
+  }
+
+  /// Waits for a turn, for as long as it is [wanted]. Completes with whether
+  /// it got one: if not, there is nothing to give back. With [mostWaiting]
+  /// already waiting, it gets none.
+  Future<bool> take(bool Function() wanted) {
+    if (!wanted()) return Future.value(false);
     if (_free > 0) {
       _free--;
-      return Future.value();
+      return Future.value(true);
     }
-    final turn = Completer<void>();
-    _waiting.add(turn);
+    sweep();
+    if (_waiting.length >= mostWaiting) return Future.value(false);
+    final turn = Completer<bool>();
+    _waiting.add((turn: turn, wanted: wanted));
     return turn.future;
   }
 
-  /// Gives a turn back, to whoever waits longest.
+  /// Gives a turn back, to whoever has waited longest and still wants one.
   void give() {
+    sweep();
     if (_waiting.isNotEmpty) {
-      _waiting.removeFirst().complete();
+      _waiting.removeFirst().turn.complete(true);
     } else {
       _free++;
     }
   }
 
-  /// Lets everyone waiting go at once, as on shutting down.
+  /// Lets go at once everyone waiting who no longer wants a turn.
+  void sweep() {
+    for (var i = _waiting.length; i > 0; i--) {
+      final waiter = _waiting.removeFirst();
+      if (waiter.wanted()) {
+        _waiting.add(waiter);
+      } else {
+        waiter.turn.complete(false);
+      }
+    }
+  }
+
+  /// Lets everyone waiting go at once, without a turn, as on shutting down.
   void releaseAll() {
     while (_waiting.isNotEmpty) {
-      _waiting.removeFirst().complete();
+      _waiting.removeFirst().turn.complete(false);
     }
   }
 }

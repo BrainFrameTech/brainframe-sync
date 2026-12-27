@@ -19,3 +19,13 @@
   connect nothing, a budget of failed knocks, at most 4 calls at once, and
   calling again for engrams that lost their place. The app now lists each
   engram's members.
+- Limits found in review: proved calls wait for the app at most 10 seconds,
+  16 at a time; at most 16 of the app's answers are awaited while answering
+  knocks; rounds stop when their device is forgotten or the network changes,
+  and so do their calls, up to taking the connection; a call being taken is
+  refused if membership changes meanwhile; at most 512 calls wait for a turn;
+  the app has 10 seconds to give each member it lists, and rounds don't wait
+  for it to cancel a list; a membership change checks every connection at
+  once, closing those not confirmed in 10 seconds; errors from the app go to a
+  new `onAppError`; and a connection holds at most 4 messages waiting to
+  leave.

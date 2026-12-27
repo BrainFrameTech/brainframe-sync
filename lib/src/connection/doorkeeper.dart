@@ -36,6 +36,8 @@ typedef AnsweredCall = ({
 /// 5. is proved when its next message can be read, and handed to [onAnswered].
 ///
 /// A refused or failed call is ended without a word, and counts as a failure.
+/// An error from the app's policy fails the call too, and goes to
+/// `onAppError`.
 final class Doorkeeper implements CallAnswerer {
   /// Answers calls for the engrams that the policy lets each caller reach.
   ///
@@ -45,6 +47,7 @@ final class Doorkeeper implements CallAnswerer {
     required this._engrams,
     required this._policy,
     required this._onAnswered,
+    required this._onAppError,
     this.limits = const ConnectionLimits(),
     this._connected,
   }) : _failures = _FailureCounts(limits);
@@ -55,11 +58,12 @@ final class Doorkeeper implements CallAnswerer {
   final Iterable<LocalEngram> Function() _engrams;
   final ConnectionPolicy _policy;
   final void Function(AnsweredCall call) _onAnswered;
+  final void Function(Object error, StackTrace stack) _onAppError;
   final bool Function(EnsembleId ensemble, ConnectionKey caller)? _connected;
   final _FailureCounts _failures;
   final _unproved = <_Attempt>{};
   final _fromAddress = <InternetAddress, int>{};
-  final _turns = _OneAtATime();
+  late final _turns = _OneAtATime(limits.appQuestions);
   var _closed = false;
 
   /// How many calls are waiting to prove themselves.
@@ -108,11 +112,13 @@ final class Doorkeeper implements CallAnswerer {
         engrams: _engrams(),
         policy: _policy,
         compute: <R extends Object>(work) => _turns.run(work, attempt.ended),
+        givenUp: attempt.ended,
         connected: _connected,
       );
-    } catch (_) {
+    } catch (error, stack) {
       _fail(attempt);
-      rethrow;
+      _onAppError(error, stack);
+      return;
     }
     if (!_unproved.contains(attempt)) return;
     if (answered == null) {
@@ -161,9 +167,14 @@ final class _Attempt {
   Future<void> get ended => _ended.future;
 }
 
-/// Runs work one piece at a time, in the order asked.
+/// Runs work one piece at a time, in the order asked, with at most [_most]
+/// pieces still running, those given up included.
 final class _OneAtATime {
+  _OneAtATime(this._most);
+
+  final int _most;
   Future<void> _last = Future.value();
+  var _running = 0;
 
   /// Runs [work] after everything asked for before it, unless [ended]
   /// completes first, which gives it up and returns null.
@@ -171,6 +182,8 @@ final class _OneAtATime {
   /// If [ended] completes while [work] runs, the next piece starts without
   /// waiting for it: work that never finishes, such as an app that never
   /// answers, holds the turn no longer than the caller's time to prove itself.
+  /// Work given up still runs until it reaches a point where it can stop, so
+  /// while [_most] pieces are still running, more are given up at once.
   Future<R?> run<R extends Object>(
     Future<R?> Function() work,
     Future<void> ended,
@@ -183,8 +196,10 @@ final class _OneAtATime {
         before.then((_) => true),
         ended.then((_) => false),
       ]);
-      if (!turn) return null;
-      return await Future.any([work(), ended.then((_) => null)]);
+      if (!turn || _running >= _most) return null;
+      _running++;
+      final running = work().whenComplete(() => _running--);
+      return await Future.any([running, ended.then((_) => null)]);
     } finally {
       // A piece given up early still makes the next wait for those before it.
       unawaited(before.whenComplete(done.complete));

@@ -135,7 +135,9 @@ final class Connection {
   /// Sends [message], at most [maxSyncMessage] bytes, once it [isReady].
   ///
   /// Completes once the message has left, and throws a [StateError] if the
-  /// connection isn't ready or closes first.
+  /// connection isn't ready or closes first, or if
+  /// [ConnectionLimits.unsentMessages] haven't left yet: await each send, or
+  /// wait for [unsent] to fall.
   Future<void> send(List<int> message) {
     if (message.length > maxSyncMessage) {
       throw ArgumentError.value(
@@ -146,6 +148,9 @@ final class Connection {
     }
     if (isClosed) throw StateError('The connection has closed.');
     if (!_isReady) throw StateError('The connection is not ready.');
+    if (unsent >= limits.unsentMessages) {
+      throw StateError('Too many messages have not left yet.');
+    }
     _synced();
     return _send([_syncType, ...message]);
   }
