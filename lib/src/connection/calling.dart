@@ -269,7 +269,7 @@ final class Slots {
   Slots(this._free, {required this.mostWaiting});
 
   /// The most that may wait for a turn. Past that, more are refused.
-  final int mostWaiting;
+  int mostWaiting;
 
   int _free;
   final _waiting = Queue<({Completer<bool> turn, bool Function() wanted})>();

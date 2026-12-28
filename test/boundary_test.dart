@@ -50,6 +50,7 @@ void main() {
       'connection_policy': ';',
       'ensemble_id': ';',
       'knock': 'show LocalEngram;',
+      'known_address': 'show AddressSource, isPublicAddress;',
       'limits': ';',
     };
     final exports = {

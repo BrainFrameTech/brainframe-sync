@@ -57,6 +57,18 @@ The app then tells it when it has something to send (`wantsToSend`), when
 membership changes (`membershipChanged`), and when the device moves to another
 network or wakes (`networkChanged`).
 
+Devices discovery can't find, such as one on another network, are called at an
+address or host name the app gives, saying whether a person entered it:
+
+```dart
+peer.addKnownAddress('sync.example.org', 7400,
+    source: AddressSource.enteredByPerson);
+```
+
+A peer in a data center starts with `hosted: true`, and no discovery. It then
+calls an address learned from anywhere but a person only if it is public, so
+nobody can aim it at the services inside its network.
+
 ## Try it
 
 Run this on two devices on the same network. Each lists the other:
@@ -70,6 +82,14 @@ other, then type messages back and forth:
 
 ```bash
 dart run example/connect.dart
+```
+
+Between networks, or without discovery, give one a fixed port and the other
+its address:
+
+```bash
+dart run example/connect.dart --port 7400 --no-discovery
+dart run example/connect.dart --call 192.0.2.7:7400 --no-discovery
 ```
 
 ## Development

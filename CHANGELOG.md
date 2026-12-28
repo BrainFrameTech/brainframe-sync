@@ -40,3 +40,13 @@
   bridge, could otherwise be left with no connection.
 - `example/connect.dart` connects two devices introduced by hand, and passes
   typed messages between them.
+- Known addresses: `SyncPeer.addKnownAddress` calls an address or host name
+  the app gives, for every engram, with or without discovery, which is now
+  optional. Each says whether a person entered it. A `hosted` peer calls one
+  learned elsewhere only at a public address (`isPublicAddress`). Names are
+  looked up again before each round, at most once in 30 seconds, and only the
+  addresses checked are dialled; one that can't be looked up is tried again,
+  ever more slowly. At most 64 are kept, and a learned one never pushes out
+  one a person entered. A name is called at 4 addresses, IPv4 and IPv6 in
+  turn, with 4 lookups at once, each given 10 seconds. `example/connect.dart` takes
+  `--call <host>:<port>`, `--port` and `--no-discovery`.
