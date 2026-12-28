@@ -429,6 +429,38 @@ The app says where each address came from:
   packet came from, never one it claims, so a stranger's packet can't make a
   peer send a DNS query.
 
+**Public means on the internet at large.** A learned address is refused if it
+is private, loopback, link-local (where cloud servers answer questions about
+themselves, at `169.254.169.254`), shared (CGNAT, which Tailscale uses),
+unique-local, unspecified, multicast or broadcast, or in a range kept for
+documentation, testing or future use. In IPv6 only `2000::/3` passes. An IPv4
+address carried inside IPv6 (mapped, NAT64, 6to4, Teredo) is refused rather
+than unwrapped, since what it reaches depends on the network.
+
+**A known address is called like a device discovery finds,** for every engram,
+with the same misses, waits and budget. It stays until the app removes it: a
+change of network clears its misses and waits, as for any address, but not
+the address, and forged announcements can't push it out.
+
+- **A name is looked up before each round,** whatever starts it, at most once
+  in 30 seconds, and again at once after a change of network. So a server
+  that moves is followed when its connection drops. Only the addresses that
+  passed the check are dialled, never the name, so a second answer can't swap
+  in an inside one. A name that can't be looked up, or gives nothing allowed,
+  is tried again after a wait that doubles from 30 seconds to an hour.
+- **Limits.** At most 64 known addresses. Past that, the oldest learned one
+  gives way; a learned address never pushes out one a person entered, and is
+  refused if a person entered them all. A name is called at 4 of its
+  addresses, IPv4 and IPv6 in turn, so a device listening on only one is
+  still tried. At most 4 lookups run at once, each given 10 seconds. One that
+  runs out of time still counts until it ends, since the system can't be made
+  to stop it.
+- **An address given that won't be called,** such as a learned private one on
+  a hosted peer, is refused at once, so the app can say so. A host or port
+  that can't be one is the app's mistake, and an error.
+- **A hosted peer with discovery** still calls the devices discovery finds,
+  which are on its own network by nature. It usually has none.
+
 It runs over plain TCP. Networks that only allow web traffic will need something
 more, such as WebSockets, which can carry the same Noise messages later.
 
@@ -497,6 +529,9 @@ the cost of emulation rather than the speed of the real device.
 - A knock that crosses a fresh connection is answered for an engram still
   missing
 - The demo connects two devices by hand, including a phone
+- A hosted peer never dials a learned address that isn't public, even when a
+  name it looked up once gave a public one
+- Known addresses outlast a change of network and forged announcements
 
 ## Settled in review
 

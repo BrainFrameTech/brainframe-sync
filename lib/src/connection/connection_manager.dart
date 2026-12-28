@@ -16,6 +16,7 @@ import 'doorkeeper.dart';
 import 'ensemble_id.dart';
 import 'handshake.dart';
 import 'knock.dart';
+import 'known_address.dart';
 import 'limits.dart';
 import 'line.dart';
 import 'tcp.dart';
@@ -84,10 +85,13 @@ final class ConnectionManager implements CallAnswerer {
     required this._onConnection,
     required this._onAppError,
     this.limits = const ConnectionLimits(),
+    this._hosted = false,
     Connect? connect,
+    Lookup? lookup,
     Random? random,
   }) : _engrams = engrams,
        _policy = policy,
+       _lookup = lookup ?? InternetAddress.lookup,
        _random = random ?? Random(),
        _slots = Slots(
          limits.callsInProgress,
@@ -111,11 +115,7 @@ final class ConnectionManager implements CallAnswerer {
       limits,
       (address) => _callAgainAt(address, waited: true),
     );
-    _refresh = Timer.periodic(limits.refreshInterval, (_) {
-      for (final (address, port) in [..._devices.keys]) {
-        _askForRound(address, port);
-      }
-    });
+    _refresh = Timer.periodic(limits.refreshInterval, (_) => _callAll());
     _doorkeeper = Doorkeeper(
       engrams: engrams,
       policy: policy,
@@ -147,6 +147,13 @@ final class ConnectionManager implements CallAnswerer {
   late final Doorkeeper _doorkeeper;
   // Devices discovery reports, by address and port, with the name announced.
   final _devices = <(InternetAddress, int), String>{};
+  // Addresses the app gave, by host and port, and where each was found.
+  final bool _hosted;
+  final Lookup _lookup;
+  final _known = <(String, int), _Known>{};
+  final _knownAt = <(InternetAddress, int), _Known>{};
+  final _lookupQueue = <_Known>{};
+  var _lookups = 0;
   final _inRound = <(InternetAddress, int)>{};
   final _roundAgain = <(InternetAddress, int)>{};
   // Known devices whose rounds wait for others to end.
@@ -259,7 +266,7 @@ final class ConnectionManager implements CallAnswerer {
       case CandidateLost():
         if (_devices[key] == name) _devices.remove(key);
     }
-    _paused.removeWhere((paused) => !_devices.containsKey(paused));
+    _paused.removeWhere((paused) => !_isTarget(paused));
     // Rounds for devices forgotten, lost or replaced stop waiting for a turn.
     _slots.sweep();
   }
@@ -269,9 +276,71 @@ final class ConnectionManager implements CallAnswerer {
   void wantsToSend(EnsembleId ensemble) {
     if (_closed) return;
     _holds.release(ensemble);
-    for (final (address, port) in [..._devices.keys]) {
-      _askForRound(address, port);
+    _callAll();
+  }
+
+  /// Calls [port] at [host], for every engram, until [removeKnownAddress],
+  /// and says whether it will.
+  ///
+  /// [host] is an address, or a name looked up before each round, at most
+  /// once in [ConnectionLimits.firstWait], and then called at the first
+  /// [ConnectionLimits.addressesPerName] addresses it gives. A name that
+  /// can't be looked up, or gives no address allowed, is looked up again
+  /// after a wait that doubles from [ConnectionLimits.firstWait] to
+  /// [ConnectionLimits.longestWait].
+  ///
+  /// It isn't kept, and false is returned, for an address
+  /// [AddressSource.learned] that a hosted peer won't call, since it isn't
+  /// public, or for one learned when every address kept was entered by a
+  /// person: past [ConnectionLimits.knownAddresses], the oldest learned one
+  /// gives way, and only a person's address may push out another person's.
+  /// A host or port that can't be one is an [ArgumentError].
+  bool addKnownAddress(String host, int port, {required AddressSource source}) {
+    final (name, literal) = _hostOf(host);
+    if (name.isEmpty || name.length > maxHostLength) {
+      throw ArgumentError.value(host, 'host', 'Not a host name or address.');
     }
+    if (port < 1 || port > 65535) {
+      throw ArgumentError.value(port, 'port', 'Not a port.');
+    }
+    if (_closed || (literal != null && !_allowed(literal, source))) {
+      return false;
+    }
+    final key = (name, port);
+    var known = _known[key];
+    if (known != null) {
+      if (source == AddressSource.enteredByPerson) known.source = source;
+    } else {
+      if (_known.length >= limits.knownAddresses) {
+        final learned = _known.values.where(
+          (k) => k.source == AddressSource.learned,
+        );
+        if (learned.isEmpty && source == AddressSource.learned) return false;
+        final oldest = learned.isEmpty ? _known.values.first : learned.first;
+        _known.remove(oldest.key);
+        _forget(oldest);
+      }
+      known = _known[key] = _Known(key, literal, source);
+    }
+    _lookUp(known);
+    return true;
+  }
+
+  /// Stops calling [port] at [host], as given to [addKnownAddress]. Its
+  /// connections stay.
+  void removeKnownAddress(String host, int port) {
+    final known = _known.remove((_hostOf(host).$1, port));
+    if (known != null) _forget(known);
+  }
+
+  // [host] as it is kept: an address in one spelling, or a name in lower
+  // case, with the address it is, if it is one.
+  static (String, InternetAddress?) _hostOf(String host) {
+    final trimmed = host.trim().toLowerCase();
+    final parsed = InternetAddress.tryParse(trimmed);
+    if (parsed == null) return (trimmed, null);
+    final literal = InternetAddress.fromRawAddress(parsed.rawAddress);
+    return (literal.address, literal);
   }
 
   /// This device moved to another network, or woke from sleep: what it knew
@@ -286,7 +355,18 @@ final class ConnectionManager implements CallAnswerer {
     _paused.clear();
     _skipped.clear();
     _afterOwnCalls.clear();
-    _slots.sweep();
+    // The same names may give other addresses here.
+    for (final known in _known.values) {
+      known
+        ..addresses = const []
+        ..failures = 0
+        ..fresh?.cancel()
+        ..fresh = null;
+    }
+    _settleKnownAt();
+    for (final known in [..._known.values]) {
+      _lookUp(known);
+    }
   }
 
   /// Asks the app again about every connection in [ensemble], and closes
@@ -341,6 +421,9 @@ final class ConnectionManager implements CallAnswerer {
   @override
   void close() {
     _closed = true;
+    for (final known in _known.values) {
+      known.deadline?.cancel();
+    }
     _doorkeeper.close();
     _refresh.cancel();
     networkChanged();
@@ -358,17 +441,27 @@ final class ConnectionManager implements CallAnswerer {
   }
 
   void _askForRound(InternetAddress address, int port, {bool waited = false}) {
-    if (_closed || !_devices.containsKey((address, port))) return;
     final key = (address, port);
+    if (_closed || !_isTarget(key)) return;
+    final known = _knownAt[key];
+    if (known != null &&
+        known.literal == null &&
+        known.fresh == null &&
+        !_devices.containsKey(key)) {
+      // A name not looked up lately: looked up first, and called wherever
+      // it is now.
+      _lookUp(known);
+      return;
+    }
     if (_inRound.contains(key)) {
       _roundAgain.add(key);
-    } else if (_inRound.length >= 2 * limits.addressesRemembered) {
+    } else if (_inRound.length >= 2 * _targets) {
       // At most that many devices are known, so the rest are rounds for
       // devices since forgotten, still ending: those waiting for a turn stop
       // at once, the others once their call or the app's answer is done. This
       // one starts when one of them ends.
       _skipped
-        ..removeWhere((skipped) => !_devices.containsKey(skipped))
+        ..removeWhere((skipped) => !_isTarget(skipped))
         ..add(key);
     } else if (_paused.contains(key) ||
         (!waited && !_waits.mayStart(address))) {
@@ -379,9 +472,177 @@ final class ConnectionManager implements CallAnswerer {
   }
 
   void _callAgainAt(InternetAddress address, {bool waited = false}) {
-    for (final (known, port) in [..._devices.keys]) {
+    for (final (known, port) in {..._devices.keys, ..._knownAt.keys}) {
       if (known == address) _askForRound(known, port, waited: waited);
     }
+  }
+
+  // Every device discovery reports, and every known address, looked up again
+  // if it is a name.
+  void _callAll() {
+    for (final (address, port) in [..._devices.keys]) {
+      _askForRound(address, port);
+    }
+    for (final known in [..._known.values]) {
+      _lookUp(known);
+    }
+  }
+
+  // The most addresses there may be to call: devices discovery reports, and
+  // where known addresses were found.
+  int get _targets => limits.addressesRemembered + _knownAt.length;
+
+  bool _isTarget((InternetAddress, int) key) =>
+      _devices.containsKey(key) || _knownAt.containsKey(key);
+
+  bool _allowed(InternetAddress address, AddressSource source) =>
+      !_hosted ||
+      source == AddressSource.enteredByPerson ||
+      isPublicAddress(address);
+
+  // Calls [known] where it was last found, after looking it up again if it
+  // is a name not looked up in the last [ConnectionLimits.firstWait].
+  void _lookUp(_Known known) {
+    if (_closed || known.removed) return;
+    if (known.literal case final literal?) {
+      known.addresses = _choose(known, [literal]);
+      _settleKnownAt();
+      _callAt(known);
+      return;
+    }
+    // Its rounds start once the lookup in progress ends.
+    if (known.looking) return;
+    if (known.fresh != null) {
+      _callAt(known);
+      return;
+    }
+    if (_lookups >= limits.lookupsInProgress) {
+      _lookupQueue.add(known);
+      return;
+    }
+    _lookups++;
+    known.looking = true;
+    final network = _network;
+    final done = Completer<List<InternetAddress>>();
+    void finish(List<InternetAddress> found) {
+      if (!done.isCompleted) done.complete(found);
+    }
+
+    known.deadline = Timer(limits.lookupTime, () => finish(const []));
+    unawaited(
+      Future.sync(
+        () => _lookup(known.key.$1),
+      ).then(finish, onError: (Object _) => finish(const [])).whenComplete(() {
+        // Only now: one past its deadline still holds a thread.
+        _lookups--;
+        _nextLookup();
+      }),
+    );
+    unawaited(
+      done.future.then((found) {
+        known
+          ..looking = false
+          ..deadline?.cancel()
+          ..deadline = null;
+        if (_closed || known.removed) return;
+        if (network != _network) {
+          _lookUp(known);
+          return;
+        }
+        final chosen = _choose(known, found);
+        final Duration wait;
+        if (chosen.isEmpty) {
+          wait = _backoff(known.failures++);
+        } else {
+          known.failures = 0;
+          wait = limits.firstWait;
+        }
+        known
+          ..addresses = chosen
+          ..fresh = Timer(wait, () {
+            known.fresh = null;
+            // Nowhere to call it: try the name again.
+            if (known.addresses.isEmpty) _lookUp(known);
+          });
+        _settleKnownAt();
+        _callAt(known);
+      }),
+    );
+  }
+
+  Duration _backoff(int failures) {
+    var wait = limits.firstWait;
+    for (var i = 0; i < failures && wait < limits.longestWait; i++) {
+      wait *= 2;
+    }
+    return wait < limits.longestWait ? wait : limits.longestWait;
+  }
+
+  void _nextLookup() {
+    while (_lookups < limits.lookupsInProgress && _lookupQueue.isNotEmpty) {
+      final next = _lookupQueue.first;
+      _lookupQueue.remove(next);
+      _lookUp(next);
+    }
+  }
+
+  // The addresses [found] for [known] that may be called, at most
+  // [ConnectionLimits.addressesPerName]: IPv4 and IPv6 in turn, so that a
+  // device listening on only one is still tried.
+  List<InternetAddress> _choose(_Known known, List<InternetAddress> found) {
+    final allowed = <InternetAddress>[];
+    for (final address in found) {
+      if (_allowed(address, known.source) && !allowed.contains(address)) {
+        allowed.add(address);
+      }
+    }
+    if (allowed.isEmpty) return const [];
+    final first = allowed.first.type;
+    final queues = [
+      [...allowed.where((a) => a.type == first)],
+      [...allowed.where((a) => a.type != first)],
+    ];
+    final chosen = <InternetAddress>[];
+    for (var i = 0; chosen.length < limits.addressesPerName; i++) {
+      if (i >= queues[0].length && i >= queues[1].length) break;
+      for (final queue in queues) {
+        if (i < queue.length && chosen.length < limits.addressesPerName) {
+          chosen.add(queue[i]);
+        }
+      }
+    }
+    return chosen;
+  }
+
+  void _callAt(_Known known) {
+    for (final address in known.addresses) {
+      _askForRound(address, known.key.$2);
+    }
+  }
+
+  void _forget(_Known known) {
+    known
+      ..removed = true
+      ..addresses = const [];
+    known.fresh?.cancel();
+    known.deadline?.cancel();
+    _lookupQueue.remove(known);
+    _settleKnownAt();
+  }
+
+  // Where each known address was found, from what each last gave; the rounds
+  // to anywhere no longer in it stop.
+  void _settleKnownAt() {
+    _knownAt.clear();
+    for (final known in _known.values) {
+      for (final address in known.addresses) {
+        _knownAt.putIfAbsent((address, known.key.$2), () => known);
+      }
+    }
+    _paused.removeWhere((paused) => !_isTarget(paused));
+    _slots
+      ..mostWaiting = 2 * _targets
+      ..sweep();
   }
 
   Duration _retryDelay() =>
@@ -399,7 +660,12 @@ final class ConnectionManager implements CallAnswerer {
     final key = (address, port);
     final network = _network;
     final name = _devices[key];
-    bool holds() => !_closed && network == _network && _devices[key] == name;
+    final wasKnown = _knownAt.containsKey(key);
+    bool holds() =>
+        !_closed &&
+        network == _network &&
+        ((name != null && _devices[key] == name) ||
+            (wasKnown && _knownAt.containsKey(key)));
     _inRound.add(key);
     _waits.started(address);
     var knocked = false;
@@ -519,7 +785,7 @@ final class ConnectionManager implements CallAnswerer {
       _inRound.remove(key);
       if (deferred && holds()) {
         _afterOwnCalls
-          ..removeWhere((waiting) => !_devices.containsKey(waiting))
+          ..removeWhere((waiting) => !_isTarget(waiting))
           ..add(key);
       }
       if (!holds()) {
@@ -564,7 +830,7 @@ final class ConnectionManager implements CallAnswerer {
   void _startSkipped() {
     for (final key in [..._skipped]) {
       _skipped.remove(key);
-      if (!_devices.containsKey(key)) continue;
+      if (!_isTarget(key)) continue;
       _askForRound(key.$1, key.$2);
       return;
     }
@@ -842,4 +1108,31 @@ final class _MemberCursor {
 
 final class _Count {
   var value = 0;
+}
+
+// An address the app gave to call.
+final class _Known {
+  _Known(this.key, this.literal, this.source);
+
+  // The host, as a name in lower case or an address, and the port.
+  final (String, int) key;
+
+  // The host, if it is an address, so never looked up.
+  final InternetAddress? literal;
+  AddressSource source;
+
+  // Where it was last found.
+  List<InternetAddress> addresses = const [];
+  bool looking = false;
+  bool removed = false;
+
+  // Lookups in a row that gave nowhere to call it.
+  int failures = 0;
+
+  // Running while the last lookup is recent enough to use, or until the next
+  // try after one that failed.
+  Timer? fresh;
+
+  // When the lookup in progress runs out of time.
+  Timer? deadline;
 }

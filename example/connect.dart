@@ -11,6 +11,15 @@
 // find each other, prove who they are, and connect; each line you type then
 // goes to the other. Ctrl+C stops.
 //
+// Without discovery, as between networks, give one a fixed port and the
+// other its address:
+//
+//   dart run example/connect.dart --port 7400 --no-discovery
+//   dart run example/connect.dart --call 192.0.2.7:7400 --no-discovery
+//
+// The address may be a host name, and an IPv6 one goes in brackets, as in
+// [2001:db8::7]:7400.
+//
 // It sends only what you type. It is a demo of connecting, not of syncing.
 
 import 'dart:async';
@@ -22,7 +31,17 @@ import 'package:brainframe_sync/brainframe_sync.dart';
 /// Both devices use this ensemble. A real one would come from the app.
 final _ensemble = EnsembleId(utf8.encode('brainframe-sync connect demo'));
 
-Future<void> main() async {
+const _usage =
+    'Usage: connect.dart [--port <port>] [--call <host>:<port>] '
+    '[--no-discovery]';
+
+Future<void> main(List<String> arguments) async {
+  final options = _Options.parse(arguments);
+  if (options == null) {
+    stderr.writeln(_usage);
+    exitCode = 64;
+    return;
+  }
   final lines = StreamIterator(
     stdin.transform(utf8.decoder).transform(const LineSplitter()),
   );
@@ -49,7 +68,7 @@ Future<void> main() async {
   final peer = await SyncPeer.start(
     engrams: () => [(ensemble: _ensemble, key: key)],
     policy: _OnlyThem(other),
-    discovery: MdnsDiscovery(),
+    discovery: options.discovery ? MdnsDiscovery() : null,
     onConnection: (connection) {
       connections.add(connection);
       stdout.writeln('Connected to ${connection.address.address}.');
@@ -57,7 +76,18 @@ Future<void> main() async {
     },
     onAppError: (error, _) => stderr.writeln('The policy failed: $error'),
     onDiscoveryError: (error) => stderr.writeln('Discovery: $error'),
+    port: options.port,
   );
+  if (options.call case (final host, final port)) {
+    try {
+      peer.addKnownAddress(host, port, source: AddressSource.enteredByPerson);
+    } on ArgumentError catch (error) {
+      stderr.writeln('Can\'t call $host:$port: ${error.message}');
+      await peer.close();
+      exitCode = 64;
+      return;
+    }
+  }
   stdout.writeln(
     'Listening on port ${peer.port}, and looking for the other device...',
   );
@@ -87,6 +117,48 @@ Future<void> main() async {
     }
   }
   await peer.close();
+}
+
+/// What the command line asked for.
+final class _Options {
+  _Options(this.port, this.call, this.discovery);
+
+  final int port;
+  final (String, int)? call;
+  final bool discovery;
+
+  /// Reads [arguments], or gives null if they make no sense.
+  static _Options? parse(List<String> arguments) {
+    var port = 0;
+    (String, int)? call;
+    var discovery = true;
+    for (var i = 0; i < arguments.length; i++) {
+      switch (arguments[i]) {
+        case '--no-discovery':
+          discovery = false;
+        case '--port' when i + 1 < arguments.length:
+          final given = int.tryParse(arguments[++i]);
+          if (given == null || given < 0 || given > 65535) return null;
+          port = given;
+        case '--call' when i + 1 < arguments.length:
+          final given = arguments[++i];
+          final colon = given.lastIndexOf(':');
+          if (colon < 1) return null;
+          final host = given.substring(0, colon);
+          final number = int.tryParse(given.substring(colon + 1));
+          if (number == null) return null;
+          call = (
+            host.startsWith('[') && host.endsWith(']')
+                ? host.substring(1, host.length - 1)
+                : host,
+            number,
+          );
+        default:
+          return null;
+      }
+    }
+    return _Options(port, call, discovery);
+  }
 }
 
 /// Prints what arrives on [connection] until it closes.

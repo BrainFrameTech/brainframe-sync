@@ -31,6 +31,10 @@ final class ConnectionLimits {
     this.refreshInterval = defaultRefreshInterval,
     this.unsentMessages = defaultUnsentMessages,
     this.appQuestions = defaultAppQuestions,
+    this.knownAddresses = defaultKnownAddresses,
+    this.addressesPerName = defaultAddressesPerName,
+    this.lookupTime = defaultLookupTime,
+    this.lookupsInProgress = defaultLookupsInProgress,
   });
 
   /// The default for [unprovedCalls].
@@ -93,6 +97,18 @@ final class ConnectionLimits {
 
   /// The default for [appQuestions].
   static const defaultAppQuestions = 16;
+
+  /// The default for [knownAddresses].
+  static const defaultKnownAddresses = 64;
+
+  /// The default for [addressesPerName].
+  static const defaultAddressesPerName = 4;
+
+  /// The default for [lookupTime].
+  static const defaultLookupTime = Duration(seconds: 10);
+
+  /// The default for [lookupsInProgress].
+  static const defaultLookupsInProgress = 4;
 
   /// Calls being answered whose callers have not yet proved themselves.
   final int unprovedCalls;
@@ -175,4 +191,18 @@ final class ConnectionLimits {
   /// Those still waiting count after their call is given up, since the app's
   /// work can't be stopped, and past this many, calls are refused at once.
   final int appQuestions;
+
+  /// Addresses the app gives to call, kept until it removes them. Past that,
+  /// the oldest learned one is dropped, or if none was learned, the oldest.
+  final int knownAddresses;
+
+  /// Of the addresses a host name gives, how many are called.
+  final int addressesPerName;
+
+  /// How long a host name's lookup may take.
+  final Duration lookupTime;
+
+  /// Lookups at once. One that ran out of time still counts until it ends,
+  /// since the system can't be made to stop it.
+  final int lookupsInProgress;
 }

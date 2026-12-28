@@ -99,6 +99,55 @@ void main() {
     expect(await a.receive(), [4]);
   });
 
+  for (final (host, what) in [
+    ('127.0.0.1', 'an address'),
+    ('localhost', 'a name'),
+  ]) {
+    test('with no discovery, a device calls $what it was given', () async {
+      Future<(SyncPeer, Future<Connection>)> startAlone(
+        ConnectionKeyPair key,
+        ConnectionKeyPair other,
+      ) async {
+        final connected = Completer<Connection>();
+        final peer = await SyncPeer.start(
+          engrams: () => [(ensemble: ensemble, key: key)],
+          policy: _Members(ensemble, {other.publicKey}),
+          onConnection: connected.complete,
+          onAppError: Error.throwWithStackTrace,
+          address: loopback,
+          hosted: true,
+        );
+        started.add(peer);
+        return (peer, connected.future);
+      }
+
+      final (callee, theirs) = await startAlone(second, first);
+      final (caller, mine) = await startAlone(first, second);
+      // A hosted peer refuses a learned loopback address, but calls one a
+      // person entered.
+      expect(
+        caller.addKnownAddress(
+          '127.0.0.1',
+          callee.port,
+          source: AddressSource.learned,
+        ),
+        isFalse,
+      );
+      expect(
+        caller.addKnownAddress(
+          host,
+          callee.port,
+          source: AddressSource.enteredByPerson,
+        ),
+        isTrue,
+      );
+      final (a, b) = await (mine, theirs).wait;
+      await a.send([7]);
+      expect(await b.receive(), [7]);
+      caller.removeKnownAddress(host, callee.port);
+    });
+  }
+
   test('a device that isn\'t a member is never connected', () async {
     final outsider = await ConnectionKeyPair.generate();
     final (firstPeer, _) = await start(

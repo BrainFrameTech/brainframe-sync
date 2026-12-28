@@ -13,6 +13,7 @@ export 'src/connection/connection_key.dart';
 export 'src/connection/connection_policy.dart';
 export 'src/connection/ensemble_id.dart';
 export 'src/connection/knock.dart' show LocalEngram;
+export 'src/connection/known_address.dart' show AddressSource, isPublicAddress;
 export 'src/connection/limits.dart';
 export 'src/crdt_types.dart';
 export 'src/discovery/announcement.dart';

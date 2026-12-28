@@ -12,6 +12,7 @@ import 'package:brainframe_sync/src/connection/connection_manager.dart';
 import 'package:brainframe_sync/src/connection/connection_policy.dart';
 import 'package:brainframe_sync/src/connection/ensemble_id.dart';
 import 'package:brainframe_sync/src/connection/knock.dart';
+import 'package:brainframe_sync/src/connection/known_address.dart';
 import 'package:brainframe_sync/src/connection/limits.dart';
 import 'package:brainframe_sync/src/discovery/peer_discovery.dart';
 
@@ -197,8 +198,12 @@ final class Device {
     ConnectionLimits limits = const ConnectionLimits(),
     Duration? latency,
     Random? random,
+    bool hosted = false,
+    Lookup? lookup,
   }) {
     manager = ConnectionManager(
+      hosted: hosted,
+      lookup: lookup,
       engrams: () => engrams,
       policy: policy,
       onConnection: connections.add,
