@@ -1,0 +1,358 @@
+# Exchanging records and files
+
+- **Status:** agreed on 2026-12-28, to be reviewed
+- **Answers for the threat model:** T25, T31 and T32, and part of T38, in
+  brainframe's `docs/p2p-sync/`
+- **Leaves open:** N89 (key rotations), N90 (membership changes), N92 (removal
+  sets) and N94 (snapshots), which nothing here may build on
+
+## What it does
+
+A connection carries messages between two members of an engram. This layer
+turns those messages into edit records and files: it works out what each side
+is missing, sends it, checks what arrives, and tells the app what it thinks of
+each one. The app stores and merges; this layer never touches storage.
+
+The goal of the first version is a demo: two clients exchange made-up edit
+records and files over a real connection. It uses a membership list and an
+engram key given by hand, so it needs none of the questions left open above,
+and it never carries anyone's real notes.
+
+## Measured: how big an edit record gets
+
+Measured on 2026-12-28 with `crdt_lf` 3.5.0 on a desktop, by
+`tool/measure_records.dart`, which can be run again whenever `crdt_lf`
+changes. Each note is at BrainFrame's limit of 128 KiB of UTF-8 text. A change
+is one `crdt_lf` change, encoded with `Change.toBytes`; a snapshot is
+`takeSnapshot().toBytes()`. Memory is the most the compiled process used,
+including the encoded changes held to measure them; with nothing in it, the
+process takes 7 MiB.
+
+| The note | Changes | Largest change | All changes | Snapshot | Memory |
+| --- | --- | --- | --- | --- | --- |
+| One insert, ASCII | 1 | 2,867,134 B | 2,867,134 B | 2,998,268 B | 154 MiB |
+| One insert, accented (2 bytes each) | 1 | 1,490,877 B | 1,490,877 B | 1,556,475 B | 96 MiB |
+| One insert, CJK (3 bytes each) | 1 | 1,032,109 B | 1,032,109 B | 1,075,861 B | 80 MiB |
+| One insert, emoji (4 bytes each) | 1 | 1,556,413 B | 1,556,413 B | 1,622,011 B | 92 MiB |
+| Typed a letter at a time, in order | 131,072 | 122 B | 15,957,717 B | 2,998,268 B | 374 MiB |
+| Typed a letter at a time, anywhere | 131,072 | 141 B | 18,361,129 B | 2,998,268 B | 380 MiB |
+| Filled, emptied, filled again | 3 | 2,883,687 B | 8,355,833 B | 3,014,780 B | 254 MiB |
+| The same, emptied and refilled in one transaction | 3 | 2,883,687 B | 8,355,833 B | 3,014,780 B | 251 MiB |
+| Filled and emptied 12 times, then filled | 25 | 2,883,689 B | 68,913,176 B | 3,014,780 B | 1,341 MiB |
+
+- **About 22 bytes for each character.** Each character gets its own element,
+  with its own ID. ASCII is the worst case, since it has the most characters
+  for its bytes.
+- **One change can be nearly the whole snapshot.** BrainFrame brings an
+  existing note in as a single insert of its whole text, so one edit record
+  can hold about 2.9 MB. Emptying the note is a change of about 2.6 MB.
+- **The largest found is 2,883,689 bytes, but the worst case isn't known.** A
+  transaction doesn't merge a delete and an insert into one change, and
+  counters in the millions add only 2 bytes. Other shapes, such as several
+  writers, or a later `crdt_lf`, could be larger.
+- **A note's history can be far larger than the note.** Typed a letter at a
+  time, one 128 KiB note has 16 MB of changes; emptied and refilled a dozen
+  times, 69 MB. How a new member catches up has to allow for that.
+- **Memory, for BrainFrame to know:** one such note took between 80 MiB and
+  1.3 GiB here. BrainFrame's budget on the smallest Pi is 448 MB. This package
+  only carries the bytes, so it doesn't act on this.
+
+So an edit record can need well over 44 connection messages.
+
+## Decisions
+
+Each was agreed in turn on 2026-12-28.
+
+### 1. Where the size caps live
+
+Every member of an engram must refuse the same records, or the history
+splits: 06 says so for files, and the low-resource rule for records.
+
+**Decided on 2026-12-28: the record cap comes from the note limit.** Each
+engram has a note limit, in bytes of UTF-8, and a file cap, both fixed when it
+is made, and the app gives both for each engram, as it gives the members. Set
+on its own, a record cap below what a full note produces would leave a note
+that can never sync, so the record cap is worked out from the note limit by a
+rule every member applies:
+
+> record cap = note limit × bytes per character + room for the header
+
+- **Bytes per character is 24,** part of the wire format version, since it
+  follows from how `crdt_lf` encodes a change. The largest measured is 22.0
+  (2,883,689 bytes for 131,072 characters); 24 leaves room for a worst case
+  not yet found. At BrainFrame's 128 KiB, the body may be 3 MiB.
+- **Room for the header** is 8 KiB (question 2).
+- **The package keeps a ceiling** on the note limit it accepts, 128 KiB for
+  now, so that a hostile engram setting can't make a Pi hold more.
+- **Changing a limit later waits,** since every member must agree on it
+  (close to N90).
+
+### 2. The record format
+
+06 fixes some of it: every edit is signed, links by hash to the edits it
+builds on, names the key it was encrypted with, and holds one `crdt_lf`
+change. The header can be read by every member; the body is encrypted.
+
+**Decided on 2026-12-28: the header.** Every member can read it; the body
+is sealed with XChaCha20-Poly1305 under the engram key.
+
+| Field | Size | Why |
+| --- | --- | --- |
+| Format version, record type | 2 B | Edit records now, other kinds later |
+| Engram | up to 65 B | As connections name it |
+| Document | 16 B | The note's ULID, BrainFrame's `crdt_lf` document ID |
+| Edit ID | 24 B | `crdt_lf`'s operation ID: the writer's peer ID and clock |
+| Dependencies | up to 128 × 56 B | Each an edit ID and the SHA-256 of that record: 06's signed, hashed link back |
+| Key ID | 16 B | Which engram key sealed the body, as 06 requires |
+| Nonce | 24 B | Random for each record, for XChaCha20-Poly1305 |
+| Body length and hash | 36 B | Checked against the cap first; lets a blind peer check the body |
+| Signature | 64 B | Ed25519, by the peer in the edit ID, so nobody signs another's edits |
+
+- **At most 128 dependencies.** A change depends on the note's heads, the
+  latest edits not yet merged. More than 128 would need that many writers
+  editing one note at once with no edit between to merge them; such a change
+  can't become a record, and the app is told so.
+- **The engram and the note are signed.** A `crdt_lf` change names neither,
+  so it is the signed header that ties a record to them: the engram must be
+  the connection's, and the app stores the change under the header's note, so
+  a record can't be replayed into another engram or note (T32).
+- **A random nonce for each record.** Every member seals with the same engram
+  key, and a nonce used twice under one key breaks ChaCha20-Poly1305. The edit
+  ID can't serve, since a conflicting record reuses it. A random 24-byte nonce
+  needs no coordination, which is what XChaCha20 is for.
+- **Room for the header is 8 KiB.** The largest header is about 7.4 KB, so
+  question 1's rule gives a record cap of note limit × 24 + 8 KiB.
+
+After decrypting, the edit ID and dependencies in the body must match the
+header. Lengths are checked before anything is read into memory, and the
+envelope is parsed by code small enough to test against every malformed input
+(06's "crafted malicious payloads").
+
+Also decided:
+
+- **Decided on 2026-12-28: the wire format pins `crdt_lf`'s change schema.**
+  Version 0 says the body is a `crdt_lf` change in schema 2, checked before
+  anything else, and a test fails as soon as an upgrade changes the schema. A
+  record in a schema this device doesn't know is kept and reported as
+  unreadable, not rejected, so a newer device's edits are neither lost nor
+  stopped from passing on. A new schema needs a new wire format version.
+- **Decided on 2026-12-28: the body is sealed in one piece.** Its header must
+  be checked against the decrypted change anyway, so the whole body is needed
+  before a verdict either way. Memory is bounded by the budget in question 8.
+  Only proved members can send, so a stranger can't make a device collect
+  anything, and a blind peer checks the signature and a hash of the body as
+  the bytes arrive, without holding the record.
+
+### 3. Records larger than a message
+
+A connection message holds at most 65,534 bytes, so a full record takes about
+50 messages, and a large file thousands.
+
+**Decided on 2026-12-28: a record and a file take turns.** Each direction of a
+connection carries at most one record and one file at a time, and alternates
+their messages, so a large file never holds up an edit. Each starts with its
+declared length, checked against its cap before anything is kept, and is
+counted as it arrives: one that runs over is refused at once.
+
+**Decided on 2026-12-28: the receiver says "send it now".** A record is sent
+only once the receiver grants it, after taking it from an offer and finding
+room in its budget; a file's pieces, 4 ahead of what the receiver has. So a
+receiver never waits by leaving the connection unread, which would hold up
+pings and trip the 90 seconds of silence.
+
+### 4. Working out what each side is missing
+
+This is the largest question. An engram can have thousands of documents and
+millions of changes, and neither side may hold the whole list.
+
+**Decided on 2026-12-28: notes are compared in buckets, and nothing is
+remembered about the other device,** close to how any-sync does it:
+
+1. Each side sums up each note as a hash of its heads, and sorts the notes
+   into 256 buckets by a hash of the note's ID. It sends one hash per bucket,
+   over the summaries in it: 8 KB in all.
+2. For each bucket that differs, the two exchange its notes' summaries, a few
+   at a time.
+3. Each note that differs then goes on to the edits themselves.
+
+It works the same after a reinstall, a restored backup, or with a device never
+met. Two engrams already in step cost one exchange of 8 KB. Making the bucket
+hashes means reading every note's summary once per connection, a few at a
+time. Syncthing instead remembers, for each device, how far through its
+records it got: cheaper between devices that know each other, but it needs
+state the app would store for each device, starts over after any reset, and
+offers again records that both devices got through a third.
+
+**Decided on 2026-12-28: for a note that differs, a version vector, then an
+offer.** The receiver sends the note's version vector, the latest edit it has
+from each writer, 24 bytes each. The sender's app lists the edits newer than
+that, in dependency order, as `crdt_lf`'s own sync does. The sender offers
+them as edit IDs and body hashes, 56 bytes each, a few at a time, and the
+receiver answers with the ones it wants: only those are sent. So a record the
+receiver refused, which doesn't move its version vector on, or one already
+arriving from another device, costs 56 bytes rather than up to 3 MiB.
+
+**Decided on 2026-12-28: when the heads still differ, walk back from them.**
+A version vector can hide a gap. A device restored from an old backup makes a
+new edit before syncing; whoever takes it now counts that writer as up to
+date, and is never offered the lost edits another device still holds. The
+two notes' heads then differ for good, though nothing is offered. So:
+
+- **The vector counts accepted records only,** never pending or quarantined
+  ones.
+- **If the vector's offer brings nothing and the heads still differ,** each
+  side sends its heads. Each head the other lacks is offered, with its
+  dependencies, back to edits both have, 64 IDs at a time, so a long gap
+  costs a few round trips and nothing large in memory.
+
+### 5. Acknowledging only what is saved
+
+A record is acknowledged only once the app confirms it is stored (CLAUDE.md).
+
+**Decided on 2026-12-28:**
+
+- **Every record sent gets one answer:** stored, with its verdict, or refused,
+  with the reason. A refused record isn't offered again on that connection.
+- **At most 4 records go unanswered** on a connection; the sender waits before
+  the fifth. What a receiver holds for them counts toward the budget in
+  question 8.
+- **The app has 30 seconds to save each record,** longer than its 10 for other
+  answers, since 3 MiB on a Pi's SD card can be slow. Past that, the record
+  counts as not received.
+- **Nothing is remembered between connections.** Records left unanswered when
+  a connection drops are found again by the next one's version vector and
+  offer, so the sender never stores what it sent.
+- **A record whose dependencies haven't arrived** is reported as pending, and
+  the app stores it, not the package. Since records are sent in dependency
+  order, this happens mostly after an earlier one was refused.
+
+### 6. Verdicts
+
+CLAUDE.md lists them: accepted, quarantined, pending, duplicate, conflicting
+and rejected, each with a reason.
+
+**Decided on 2026-12-28,** checked in this order, cheapest first:
+
+| Verdict | When | Who decides |
+| --- | --- | --- |
+| Rejected | Malformed, over the cap, a bad signature, can't be decrypted, the header doesn't match the change, or the signer isn't a writer | The package, asking the app for the signer's key and standing |
+| Quarantined | Sealed with a key this device doesn't have yet, or in a schema it doesn't know | The package; the app keeps it and asks for a check again later |
+| Duplicate | The same edit ID and hash as one stored | The package, asking the app what it holds under the ID |
+| Conflicting | The same edit ID with different content (06) | The package, from the same answer |
+| Pending | A dependency isn't stored yet | The package, asking about each dependency's ID and hash |
+| Accepted | Everything checks out | The package |
+
+- **The app answers through interfaces it implements,** as it does for
+  connections: a writer's signing key and standing, an engram key by its ID,
+  and what it holds under an edit ID. Each question counts toward the limit
+  on the app's unanswered questions, so a record's dependencies, up to 128,
+  are asked about in one question rather than one each.
+- **The signature is checked before anything is decrypted,** so a forged
+  record costs one check, about 8 ms on a Pi 4.
+- **Edits from a removed peer after its removal** are 06's quarantine case,
+  which needs removal sets (N92). Until then the app's answer about standing
+  covers it: a signer it calls removed is rejected.
+
+### 7. Files
+
+BrainFrame already records a file's version as a `crdt_lf` change: a register
+holding the file's SHA-256 and size, never its bytes. So a file's edit record
+is an ordinary edit record, and this is about moving the bytes.
+
+**Decided on 2026-12-28:**
+
+- **The app asks for the bytes.** Once a file's record is accepted, the app
+  checks whether it has that file, and if not asks the package to fetch it
+  from a device that has it.
+- **On the wire, a file is named by a keyed hash:** a hash of its SHA-256,
+  keyed with the engram key. The plain SHA-256 is only ever inside a record's
+  encrypted body, so a blind peer that stores and passes files on can't check
+  whether the engram holds a file it already knows.
+- **The size comes first,** and the receiver refuses the file at once if it is
+  over the engram's file cap or differs from the size in the record.
+- **Sealed in pieces of about 64 KiB with the STREAM construction,** as `age`
+  does: the file starts with a random 16-byte salt, its own key is derived
+  from the engram key and the salt with HKDF-SHA256, and each piece's nonce is
+  its number and a flag marking the last. Nonces repeat across files but never
+  under one key, and a file cut short, reordered or padded is caught.
+  Each piece goes straight into a sink the app gives, so a file is never held
+  whole.
+- **The SHA-256 is checked at the end** against the record, and the verdict
+  reported; the app decides what to keep.
+- **A broken transfer picks up where it stopped:** the app says how many bytes
+  it has, and the sender starts at the next piece.
+- **Open: what a blind peer can check of a file.** It has neither the key nor
+  the plain hash, so it can check neither a piece nor the whole, only the
+  size. Blind peers aren't built yet.
+
+### 8. Limits
+
+**Decided on 2026-12-28.** Each gets a test that would fail without it.
+
+| What | Limit | Why |
+| --- | --- | --- |
+| Records being received, checked or saved, across all connections | 16 MiB in all, and one full-size record per peer | About 5 full-size records, however many connections; no member can take it all |
+| Records unanswered on a connection | 4 | Question 5 |
+| Time for the app to save a record | 30 s | Question 5 |
+| Note summaries in one message, comparing buckets | 64 | About 3 KB; the next batch waits for the answer |
+| Edit IDs in one offer | 64, one offer waiting at a time | About 3.5 KB |
+| Files arriving at once | 4 across all connections, one per peer | Each holds one of the app's sinks open |
+| Pieces of a file granted ahead | 4 | Question 3 |
+| A file's piece | 64 KiB | One message |
+| A record or file that stops arriving | Dropped after 10 s with no piece | So a stalled one frees its place |
+| A record that arrives too slowly | Dropped after 10 s + 1 s for each 16 KiB, about 3 minutes in full | A piece every 9 s would otherwise hold its place for minutes |
+
+- **Members are slowed, never counted.** 06 worries about a compromised writer
+  sending millions of small edits. Refusing records past a count would let one
+  device accept what another refuses, the split the size rules prevent. A busy
+  receiver grants records more slowly instead, so a flood costs time and
+  refuses nothing. A cap on how many records an engram may hold has to be a protocol
+  rule every member applies, so it goes to brainframe's review notes.
+- **10 seconds is shorter than a connection's 90 seconds of silence,** since a
+  stalled record holds memory and a silent connection almost none.
+
+### 9. The demo
+
+**Decided on 2026-12-28:** `example/sync.dart`, built on `connect.dart`.
+
+- **Two pastes introduce the devices.** The first makes a new engram, with an
+  ID, a key, and its own connection and signing keys, and prints them as one
+  code. The second pastes it and prints its own two keys for the first. Passing
+  the engram key so is fine only because the notes are made up; it stands in
+  for joining (N90).
+- **Commands:** `note <name> <text>` adds text to a made-up note, held only in
+  memory; `fill <name>` fills one to 128 KiB, for a full-size record;
+  `file <path>` sends a file; `show <name>` prints a note as this device has
+  it.
+- **Both print the verdict on each record and file** as it arrives. Files
+  received go to the folder given with `--out`.
+- **The caps are options,** `--note-limit` and `--file-cap`, so setting them
+  differently on the two shows a record refused for its size.
+- **It shows the edge cases:** edits on both sides while apart merge when they
+  meet again, a file over the cap is refused before its first byte, and a
+  transfer stopped with Ctrl+C picks up where it stopped.
+
+## How we will know it works
+
+- A record or file over its cap is refused before anything is kept, and one
+  that runs past its declared length is refused at once
+- Every malformed header and body is rejected, with its reason, and none
+  crashes the parser
+- A forged or altered record is rejected before anything is decrypted
+- A record in an unknown schema, or sealed with a key not held yet, is
+  quarantined, not rejected
+- The same edit ID with other content is reported as conflicting
+- Two engrams in step exchange only bucket hashes
+- A record refused once is offered again for 56 bytes, never sent again in
+  full
+- Nothing is acknowledged before the app confirms it is stored
+- A record or file that stalls is dropped after 10 seconds, and its place
+  freed
+- Records held stay within 16 MiB however many connections, one full-size
+  record per peer, and one that arrives too slowly is dropped
+- A receiver that is busy still answers pings, and its connections stay up
+- A file is never held whole, its hash is checked, and a broken transfer
+  resumes from the next piece
+- The wire format test fails when `crdt_lf`'s change schema changes
+- The demo exchanges edits and a file between two devices, including a
+  full-size record, and merges edits made while apart
