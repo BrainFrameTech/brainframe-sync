@@ -40,24 +40,29 @@ void main() {
   });
 
   test('the public API leaves the wire format private', () {
-    // The rest of src/connection carries the handshake, the knock and the
+    // The rest of src carries the handshake, the knock, the records and the
     // messages on the wire, which may change freely while the wire format is
     // version 0. What the app needs from it is exported by name, and nothing
     // else is exported at all.
     const allowed = {
-      'connection': 'show Connection, maxSyncMessage;',
-      'connection_key': ';',
-      'connection_policy': ';',
-      'ensemble_id': ';',
-      'knock': 'show LocalEngram;',
-      'known_address': 'show AddressSource, isPublicAddress;',
-      'limits': ';',
+      'connection/connection': 'show Connection, maxSyncMessage;',
+      'connection/connection_key': ';',
+      'connection/connection_policy': ';',
+      'connection/ensemble_id': ';',
+      'connection/knock': 'show LocalEngram;',
+      'connection/known_address': 'show AddressSource, isPublicAddress;',
+      'connection/limits': ';',
+      'crdt_types': ';',
+      'discovery/announcement': ';',
+      'discovery/candidate_table': ';',
+      'discovery/in_memory_discovery': ';',
+      'discovery/mdns_discovery': 'show MdnsDiscovery;',
+      'discovery/peer_discovery': ';',
+      'sync_peer': ';',
     };
     final exports = {
       for (final line in File('lib/brainframe_sync.dart').readAsLinesSync())
-        if (RegExp(
-              r"^export 'src/connection/(\w+)\.dart'(.*)$",
-            ).firstMatch(line)
+        if (RegExp(r"^export 'src/([\w/]+)\.dart'(.*)$").firstMatch(line)
             case final match?)
           match[1]!: match[2]!.trim(),
     };

@@ -1,6 +1,7 @@
 # Exchanging records and files
 
-- **Status:** agreed on 2026-12-28, to be reviewed
+- **Status:** agreed on 2026-12-28. The record format is built (2026-12-30);
+  the rest is not yet
 - **Answers for the threat model:** T25, T31 and T32, and part of T38, in
   brainframe's `docs/p2p-sync/`
 - **Leaves open:** N89 (key rotations), N90 (membership changes), N92 (removal
@@ -143,6 +144,60 @@ Also decided:
   anything, and a blind peer checks the signature and a hash of the body as
   the bytes arrive, without holding the record.
 
+**Settled while building it, on 2026-12-30.** The code is in
+`lib/src/records/`.
+
+- **A header format this device doesn't know is rejected, not kept.** Even
+  its layout is unknown, so neither its signature nor its size can be
+  checked, and nothing unchecked is stored. An unknown `crdt_lf` schema is
+  different: it is found inside a body whose signature and seal have already
+  checked, so that record is quarantined.
+- **An edit ID is unique only within a note.** BrainFrame writes every note
+  under one peer ID, and each note keeps its own clock, so two notes edited
+  in the same millisecond share an edit ID. A record is known by its note and
+  edit ID, and the app is asked what it holds in the record's own note.
+- **A dependency held under another hash is conflicting,** with the
+  dependency named. Like two records with one edit ID, it shows that two
+  versions of an edit exist.
+- **The cap counts the sealed body, tag included.** The body cap is the
+  note limit × 24; the record cap adds the 8 KiB of header room.
+- **A record's hash is the SHA-256 of its signed header,** every byte before
+  the signature. It is what dependents name and what decides a duplicate. It
+  covers the body through the body's hash, and doesn't depend on how a
+  signature library treats signatures that can be rewritten. Sealing a change
+  twice makes two records, with two nonces and two hashes, which a receiver
+  holding the first reports as conflicting. So, as agreed, a writer seals
+  each change once and keeps the record, and the app sends those bytes
+  again.
+- **Version 255 is reserved.** The version byte is the one part of a
+  record fixed forever: a device reads it first and rejects a version it
+  doesn't know, so every byte after it may change in a later format. To keep
+  a way past 254 versions, 255 will never be a version itself; it is kept to
+  mean that a longer version number follows. Until such a format exists, a
+  record starting with 255 is rejected like any other unknown version.
+- **A header has one valid form.** Its dependencies are in order of edit ID,
+  byte by byte, none named twice and none the edit itself; the body is at
+  least its 16-byte tag; nothing follows the body. Two peers that accept a
+  record agree on every byte of it.
+- **The signature covers a context string first,**
+  `brainframe-sync edit record, format 0` and a zero byte, so a signature
+  made for anything else can't pass for an edit record.
+- **The body's associated data is the header through the nonce,** so a body
+  can't be moved under another header. The body's length and hash come after
+  it and are covered by the signature.
+- **The signer's standing is told only after the signature checks.**
+  Anyone can name a removed member in a header; until the signature checks,
+  the record is just a forgery.
+- **The package reads the change's IDs itself** before handing the body to
+  `crdt_lf`: the schema byte, at most 128 dependencies, and every length
+  checked. `crdt_lf`'s reader multiplies a count it hasn't bounded.
+- **Measured on golem,** a full-size record of 3 MiB takes about 0.4 s to
+  seal and 0.33 s to check, with a peak of 15 to 17 MiB above the start:
+  some five copies of the record while it is opened. The 16 MiB budget in
+  question 8 counts records held, so, as agreed, records over 1 MiB are
+  checked one at a time across every connection, and smaller ones meanwhile.
+  The worst case is about 16 MiB held and 17 MiB being checked.
+
 ### 3. Records larger than a message
 
 A connection message holds at most 65,534 bytes, so a full record takes about
@@ -235,10 +290,10 @@ and rejected, each with a reason.
 
 | Verdict | When | Who decides |
 | --- | --- | --- |
-| Rejected | Malformed, over the cap, a bad signature, can't be decrypted, the header doesn't match the change, or the signer isn't a writer | The package, asking the app for the signer's key and standing |
+| Rejected | In a header format this device doesn't know, malformed, over the cap, a bad signature, can't be decrypted, the header doesn't match the change, or the signer isn't a writer | The package, asking the app for the signer's key and standing |
 | Quarantined | Sealed with a key this device doesn't have yet, or in a schema it doesn't know | The package; the app keeps it and asks for a check again later |
 | Duplicate | The same edit ID and hash as one stored | The package, asking the app what it holds under the ID |
-| Conflicting | The same edit ID with different content (06) | The package, from the same answer |
+| Conflicting | The same edit ID with different content (06), or a dependency held under another hash | The package, from the same answer |
 | Pending | A dependency isn't stored yet | The package, asking about each dependency's ID and hash |
 | Accepted | Everything checks out | The package |
 
