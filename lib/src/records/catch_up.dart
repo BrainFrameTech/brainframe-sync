@@ -18,6 +18,7 @@ import 'dart:typed_data';
 
 import 'package:cryptography/dart.dart';
 
+import '../connection/connection.dart' show maxSyncMessage;
 import '../connection/ensemble_id.dart';
 import '../crdt_types.dart';
 import 'document_id.dart';
@@ -35,6 +36,17 @@ const maxNotesPerPage = 256;
 /// the other side then offers their edits again, and they cost an offer
 /// entry each to turn down.
 const maxVectorWriters = 2048;
+
+/// The most heads of a note one side sends: 56 bytes each, so 14 KiB. A
+/// note with more is fetched whole instead.
+const maxHeads = 256;
+
+/// The most edits a walk back from the heads collects: past that, the note
+/// is fetched whole instead, each edit already held turned down.
+const maxWalk = 1024;
+
+/// The most edits named in one ask for dependencies, or for an offer.
+const maxEditsAsked = 64;
 
 /// The length of a note's summary, and of a bucket's hash.
 const summaryLength = 32;
@@ -120,6 +132,29 @@ abstract interface class NoteIndex {
     DocumentId document,
     List<VersionEntry> vector,
   );
+
+  /// The heads of [document]'s accepted edits: those no other accepted edit
+  /// builds on. The package reads at most [maxHeads] and one more.
+  Stream<({OperationId edit, RecordHash hash})> headsOf(
+    EnsembleId engram,
+    DocumentId document,
+  );
+
+  /// What each of [edits] builds on, in order, if it is an accepted edit to
+  /// [document]; null for one that isn't.
+  Future<List<List<Dependency>?>> dependenciesOf(
+    EnsembleId engram,
+    DocumentId document,
+    List<OperationId> edits,
+  );
+
+  /// How to offer each of [edits], in order, if it is an accepted edit to
+  /// [document]; null for one that isn't.
+  Future<List<OfferEntry?>> entriesOf(
+    EnsembleId engram,
+    DocumentId document,
+    List<OperationId> edits,
+  );
 }
 
 /// The bucket of [document]: the first byte of SHA-256 of a context string
@@ -150,6 +185,9 @@ typedef CatchUpResult = ({
   /// The notes it sent a version vector for.
   int notesAsked,
 
+  /// The notes it walked back from the heads of.
+  int notesWalked,
+
   /// Whether it went through every bucket that differed. False if the app
   /// failed or was too slow, the peer stopped being a member, or the
   /// session ended first.
@@ -166,7 +204,21 @@ final class CatchUpLink {
     required this.onAppError,
     required this.broken,
     required this.ended,
+    required this.onOtherVersion,
   });
+
+  /// Hears of an edit the other side holds under another hash than this
+  /// device accepted it under.
+  final void Function(
+    ({
+      DocumentId document,
+      OperationId edit,
+      RecordHash offered,
+      RecordHash held,
+    })
+    seen,
+  )
+  onOtherVersion;
 
   /// Queues a message.
   final void Function(Uint8List message) send;
@@ -232,6 +284,10 @@ final class CatchUp {
     _page = null;
     _caughtUp?.completeError(const _Stopped());
     _caughtUp = null;
+    _heads?.completeError(const _Stopped());
+    _heads = null;
+    _deps?.completeError(const _Stopped());
+    _deps = null;
     _finish(complete: false);
   }
 
@@ -305,6 +361,16 @@ final class CatchUp {
         _onVector(message);
       case TransportType.caughtUp:
         _onCaughtUp(message);
+      case TransportType.headsWanted:
+        _onHeadsWanted(message);
+      case TransportType.heads:
+        _onHeads(message);
+      case TransportType.dependenciesWanted:
+        _onDependenciesWanted(message);
+      case TransportType.dependencies:
+        _onDependencies(message);
+      case TransportType.offerThese:
+        _onOfferThese(message);
       default:
         throw _link.broken('An unknown message of catching up.');
     }
@@ -328,6 +394,7 @@ final class CatchUp {
   // --- Pulling what we are missing ----------------------------------------
 
   var _asked = 0;
+  var _walked = 0;
   var _differing = 0;
   Completer<_Page>? _page;
   ({int bucket, DocumentId? after})? _pageAsked;
@@ -354,11 +421,15 @@ final class CatchUp {
           final page = await _askNotes(bucket, after);
           final different = await _differentFrom(bucket, after, page.notes);
           if (different == null) return _finish(complete: false);
-          for (final document in different) {
+          for (final theirs in different) {
+            final document = theirs.document;
             if (!_link.mayExchange()) return _finish(complete: false);
             final vector = await _vectorOf(document);
             if (vector == null) return _finish(complete: false);
             await _askAfter(document, vector);
+            if (!await _walkIfStillDifferent(theirs)) {
+              return _finish(complete: false);
+            }
           }
           if (!page.more) break;
           after = page.notes.last.document;
@@ -375,6 +446,7 @@ final class CatchUp {
     _result.complete((
       bucketsDiffering: _differing,
       notesAsked: _asked,
+      notesWalked: _walked,
       complete: complete,
     ));
   }
@@ -393,13 +465,13 @@ final class CatchUp {
 
   /// Which of [theirs], the other side's notes in [bucket] after [after],
   /// this device holds differently or not at all; null if the app failed.
-  Future<List<DocumentId>?> _differentFrom(
+  Future<List<NoteSummary>?> _differentFrom(
     int bucket,
     DocumentId? after,
     List<NoteSummary> theirs,
   ) async {
     if (theirs.isEmpty) return const [];
-    final different = <DocumentId>[];
+    final different = <NoteSummary>[];
     final ours = _timed(_index.summaries(engram, bucket: bucket, after: after));
     try {
       NoteSummary? mine;
@@ -414,7 +486,7 @@ final class CatchUp {
         if (mine == null ||
             mine.document != note.document ||
             compareBytes(mine.heads, note.heads) != 0) {
-          different.add(note.document);
+          different.add(note);
         }
       }
       return different;
@@ -442,9 +514,9 @@ final class CatchUp {
   }
 
   Future<void> _askAfter(DocumentId document, List<VersionEntry> vector) {
+    _asked++;
     final done = _caughtUp = Completer<void>();
     _vectorAsked = document;
-    _asked++;
     final message = ByteData(19 + vector.length * 24)
       ..setUint8(0, TransportType.vector)
       ..setUint16(17, vector.length);
@@ -456,6 +528,311 @@ final class CatchUp {
     }
     _link.send(bytes);
     return done.future;
+  }
+
+  // --- Walking back from the heads ---------------------------------------
+
+  Completer<_Heads>? _heads;
+  DocumentId? _headsAsked;
+  Completer<List<_Answer>>? _deps;
+  ({DocumentId document, List<OperationId> edits})? _depsAsked;
+
+  /// Walks back from the heads of [theirs] if this device's summary of it
+  /// still differs; false if the app failed or the peer stopped being a
+  /// member.
+  ///
+  /// It stops only at edits this device has accepted: one it holds pending
+  /// still waits on what the walk is looking for.
+  Future<bool> _walkIfStillDifferent(NoteSummary theirs) async {
+    final document = theirs.document;
+    final mine = await _summaryOf(document);
+    if (mine == _failed) return false;
+    if (mine != null && compareBytes(mine, theirs.heads) == 0) return true;
+    if (!_link.mayExchange()) return false;
+    _walked++;
+    final heads = await _askHeads(document);
+    if (heads.tooMany) return _fetchWhole(document);
+    final missing = await _notAccepted(document, heads.heads);
+    if (missing == null) return false;
+    // Each edit found missing, with those it builds on also missing.
+    final found = <OperationId, List<OperationId>>{};
+    // Every edit found missing, each one instance.
+    final known = {for (final edit in missing) edit: edit};
+    final frontier = List.of(missing);
+    while (frontier.isNotEmpty) {
+      if (!_link.mayExchange()) return false;
+      final asking = frontier.take(maxEditsAsked).toList();
+      final answers = await _askDependencies(document, asking);
+      final answered = {for (final a in answers) a.edit};
+      final unaccepted = await _notAccepted(document, [
+        for (final a in answers) ...?a.deps,
+      ]);
+      if (unaccepted == null) return false;
+      final missingNow = unaccepted.toSet();
+      // In order, so each extra answer follows the one naming it.
+      for (final answer in answers) {
+        final edit = known[answer.edit];
+        final deps = answer.deps;
+        // Not missing here, or not held there.
+        if (edit == null || deps == null) continue;
+        for (final d in deps) {
+          if (known.containsKey(d.edit) || !missingNow.contains(d.edit)) {
+            continue;
+          }
+          if (known.length == maxWalk) return _fetchWhole(document);
+          known[d.edit] = d.edit;
+          frontier.add(d.edit);
+        }
+        found[edit] = [for (final d in deps) ?known[d.edit]];
+      }
+      frontier.removeWhere(answered.contains);
+    }
+    for (final batch in _slices(_inDependencyOrder(found))) {
+      if (!_link.mayExchange()) return false;
+      await _askOffer(document, batch);
+    }
+    return true;
+  }
+
+  /// [found]'s edits, each after those it builds on; any caught in a cycle,
+  /// which no honest history has, are left out.
+  static List<OperationId> _inDependencyOrder(
+    Map<OperationId, List<OperationId>> found,
+  ) {
+    final waiting = <OperationId, int>{};
+    final builtOnBy = <OperationId, List<OperationId>>{};
+    for (final MapEntry(key: edit, value: deps) in found.entries) {
+      final inFound = deps.where(found.containsKey).toSet();
+      waiting[edit] = inFound.length;
+      for (final d in inFound) {
+        (builtOnBy[d] ??= []).add(edit);
+      }
+    }
+    final ready = [
+      for (final MapEntry(:key, :value) in waiting.entries)
+        if (value == 0) key,
+    ];
+    final order = <OperationId>[];
+    for (var i = 0; i < ready.length; i++) {
+      final edit = ready[i];
+      order.add(edit);
+      for (final later in builtOnBy[edit] ?? const <OperationId>[]) {
+        final left = waiting[later] = waiting[later]! - 1;
+        if (left == 0) ready.add(later);
+      }
+    }
+    return order;
+  }
+
+  /// The note whole, in dependency order: what an empty vector asks for.
+  Future<bool> _fetchWhole(DocumentId document) async {
+    if (!_link.mayExchange()) return false;
+    await _askAfter(document, const []);
+    return true;
+  }
+
+  static final _failed = Uint8List(0);
+
+  /// This device's summary of [document]: null if it holds no accepted edit
+  /// to it, and [_failed] if the app failed.
+  Future<Uint8List?> _summaryOf(DocumentId document) async {
+    final heads = _timed(_index.headsOf(engram, document));
+    try {
+      final all = <({OperationId edit, RecordHash hash})>[];
+      while (await heads.moveNext()) {
+        all.add(heads.current);
+        // More than the most the other side sends: they can't match.
+        if (all.length > maxHeads) return _failedOrDifferent;
+      }
+      return all.isEmpty ? null : NoteSummary.of(all);
+    } on Object catch (error, stack) {
+      if (!_ended) _link.onAppError(error, stack);
+      return _failed;
+    } finally {
+      heads.cancel();
+    }
+  }
+
+  /// A summary no note has, so the walk goes on to the heads.
+  static final _failedOrDifferent = Uint8List(summaryLength + 1);
+
+  /// Those of [edits] this device hasn't accepted, in order; null if the app
+  /// failed. One accepted under another hash is told to the
+  /// app, and left alone: a conflict, not a gap.
+  Future<List<OperationId>?> _notAccepted(
+    DocumentId document,
+    List<({OperationId edit, RecordHash hash})> edits,
+  ) async {
+    final missing = <OperationId>[];
+    try {
+      for (final batch in _slices(edits)) {
+        final ours = await _index
+            .entriesOf(engram, document, [for (final e in batch) e.edit])
+            .timeout(appTime);
+        for (var i = 0; i < batch.length; i++) {
+          final entry = i < ours.length ? ours[i] : null;
+          if (entry == null || entry.edit != batch[i].edit) {
+            missing.add(batch[i].edit);
+          } else if (entry.hash != batch[i].hash) {
+            _link.onOtherVersion((
+              document: document,
+              edit: entry.edit,
+              offered: batch[i].hash,
+              held: entry.hash,
+            ));
+          }
+        }
+      }
+      return missing;
+    } on Object catch (error, stack) {
+      if (!_ended) _link.onAppError(error, stack);
+      return null;
+    }
+  }
+
+  Future<_Heads> _askHeads(DocumentId document) {
+    final heads = _heads = Completer<_Heads>();
+    _headsAsked = document;
+    _link.send(
+      Uint8List(1 + DocumentId.length)
+        ..[0] = TransportType.headsWanted
+        ..setAll(1, document.bytes),
+    );
+    return heads.future;
+  }
+
+  Future<List<_Answer>> _askDependencies(
+    DocumentId document,
+    List<OperationId> edits,
+  ) {
+    final deps = _deps = Completer<List<_Answer>>();
+    _depsAsked = (document: document, edits: edits);
+    _link.send(_namingEdits(TransportType.dependenciesWanted, document, edits));
+    return deps.future;
+  }
+
+  Future<void> _askOffer(DocumentId document, List<OperationId> edits) {
+    final done = _caughtUp = Completer<void>();
+    _vectorAsked = document;
+    _link.send(_namingEdits(TransportType.offerThese, document, edits));
+    return done.future;
+  }
+
+  static Uint8List _namingEdits(
+    int type,
+    DocumentId document,
+    List<OperationId> edits,
+  ) {
+    final message = BytesBuilder(copy: false)
+      ..addByte(type)
+      ..add(document.bytes)
+      ..addByte(edits.length);
+    for (final edit in edits) {
+      message.add(edit.toUint8List());
+    }
+    return message.toBytes();
+  }
+
+  void _onHeads(Uint8List message) {
+    final heads = _heads;
+    final asked = _headsAsked;
+    if (heads == null || asked == null) {
+      throw _link.broken('Heads not asked for.');
+    }
+    if (message.length < 20 ||
+        DocumentId(Uint8List.sublistView(message, 1, 17)) != asked) {
+      throw _link.broken('Heads of a note not asked about.');
+    }
+    final tooMany = message[17];
+    final count = ByteData.sublistView(message).getUint16(18);
+    if (tooMany > 1 ||
+        (tooMany == 1 && count != 0) ||
+        count > maxHeads ||
+        message.length != 20 + count * _headLength) {
+      throw _link.broken('Heads that are not what was asked for.');
+    }
+    final list = <({OperationId edit, RecordHash hash})>[];
+    final seen = <OperationId>{};
+    for (var i = 0; i < count; i++) {
+      final at = 20 + i * _headLength;
+      final edit = OperationId.fromUint8List(message, offset: at);
+      if (!seen.add(edit)) throw _link.broken('A head named twice.');
+      list.add((
+        edit: edit,
+        hash: RecordHash(
+          Uint8List.sublistView(message, at + 24, at + _headLength),
+        ),
+      ));
+    }
+    _heads = null;
+    _headsAsked = null;
+    heads.complete(_Heads(list, tooMany: tooMany == 1));
+  }
+
+  void _onDependencies(Uint8List message) {
+    final deps = _deps;
+    final asked = _depsAsked;
+    if (deps == null || asked == null) {
+      throw _link.broken('Dependencies not asked for.');
+    }
+    if (message.length < 19 ||
+        DocumentId(Uint8List.sublistView(message, 1, 17)) != asked.document) {
+      throw _link.broken('Dependencies of a note not asked about.');
+    }
+    final count = ByteData.sublistView(message).getUint16(17);
+    if (count < 1) throw _link.broken('Dependencies of no edit.');
+    final answers = <_Answer>[];
+    // What earlier answers name: the only edits an extra answer may be of.
+    final named = <OperationId>{};
+    final inMessage = <OperationId>{};
+    var at = 19;
+    for (var i = 0; i < count; i++) {
+      if (at + 26 > message.length) {
+        throw _link.broken('Dependencies cut short.');
+      }
+      final edit = OperationId.fromUint8List(message, offset: at);
+      final held = message[at + 24];
+      final n = message[at + 25];
+      at += 26;
+      final rightEdit = i < asked.edits.length
+          ? edit == asked.edits[i]
+          : named.contains(edit) && !inMessage.contains(edit);
+      if (!rightEdit ||
+          held > 1 ||
+          (held == 0 && n != 0) ||
+          n > maxDependencies ||
+          at + n * _dependencyLength > message.length) {
+        throw _link.broken('Dependencies that are not what was asked for.');
+      }
+      inMessage.add(edit);
+      if (held == 0) {
+        answers.add((edit: edit, deps: null));
+        continue;
+      }
+      final list = [
+        for (var j = 0; j < n; j++)
+          (
+            edit: OperationId.fromUint8List(
+              message,
+              offset: at + j * _dependencyLength,
+            ),
+            hash: RecordHash(
+              Uint8List.sublistView(
+                message,
+                at + j * _dependencyLength + 24,
+                at + (j + 1) * _dependencyLength,
+              ),
+            ),
+          ),
+      ];
+      named.addAll([for (final d in list) d.edit]);
+      answers.add((edit: edit, deps: list));
+      at += n * _dependencyLength;
+    }
+    if (at != message.length) throw _link.broken('Dependencies run on.');
+    _deps = null;
+    _depsAsked = null;
+    deps.complete(answers);
   }
 
   void _onNotes(Uint8List message) {
@@ -591,6 +968,180 @@ final class CatchUp {
     _link.send(bytes);
   }
 
+  void _onHeadsWanted(Uint8List message) {
+    if (message.length != 1 + DocumentId.length) {
+      throw _link.broken('A malformed ask for heads.');
+    }
+    _startAnswering();
+    unawaited(_answerHeads(DocumentId(Uint8List.sublistView(message, 1))));
+  }
+
+  Future<void> _answerHeads(DocumentId document) async {
+    final list = <({OperationId edit, RecordHash hash})>[];
+    var tooMany = false;
+    if (_link.mayExchange()) {
+      final heads = _timed(_index.headsOf(engram, document));
+      try {
+        while (await heads.moveNext()) {
+          if (list.length == maxHeads) {
+            tooMany = true;
+            list.clear();
+            break;
+          }
+          list.add(heads.current);
+        }
+      } on Object catch (error, stack) {
+        // None, then: the other side finds nothing to walk back from.
+        if (!_ended) _link.onAppError(error, stack);
+        list.clear();
+      } finally {
+        heads.cancel();
+      }
+    }
+    if (_ended) return;
+    final message = ByteData(20 + list.length * _headLength)
+      ..setUint8(0, TransportType.heads)
+      ..setUint8(17, tooMany ? 1 : 0)
+      ..setUint16(18, list.length);
+    final bytes = message.buffer.asUint8List()..setAll(1, document.bytes);
+    for (var i = 0; i < list.length; i++) {
+      bytes
+        ..setAll(20 + i * _headLength, list[i].edit.toUint8List())
+        ..setAll(44 + i * _headLength, list[i].hash.bytes);
+    }
+    _answering = false;
+    _link.send(bytes);
+  }
+
+  /// The note and edits a message of type 17 or 19 names.
+  ({DocumentId document, List<OperationId> edits}) _edits(Uint8List message) {
+    if (message.length < 18) throw _link.broken('A malformed ask for edits.');
+    final count = message[17];
+    if (count < 1 ||
+        count > maxEditsAsked ||
+        message.length != 18 + count * 24) {
+      throw _link.broken('A malformed ask for edits.');
+    }
+    return (
+      document: DocumentId(Uint8List.sublistView(message, 1, 17)),
+      edits: [
+        for (var i = 0; i < count; i++)
+          OperationId.fromUint8List(message, offset: 18 + i * 24),
+      ],
+    );
+  }
+
+  void _onDependenciesWanted(Uint8List message) {
+    final asked = _edits(message);
+    _startAnswering();
+    unawaited(_answerDependencies(asked.document, asked.edits));
+  }
+
+  /// Answers what [edits] build on, then carries on down what those name,
+  /// as far as one message holds.
+  Future<void> _answerDependencies(
+    DocumentId document,
+    List<OperationId> edits,
+  ) async {
+    final message = BytesBuilder(copy: false)
+      ..addByte(TransportType.dependencies)
+      ..add(document.bytes)
+      ..add([0, 0]);
+    var count = 0;
+    var length = 19;
+    var full = false;
+    void add(OperationId edit, List<Dependency>? deps) {
+      length += 26 + (deps?.length ?? 0) * _dependencyLength;
+      count++;
+      message
+        ..add(edit.toUint8List())
+        ..addByte(deps == null ? 0 : 1)
+        ..addByte(deps?.length ?? 0);
+      for (final d in deps ?? const <Dependency>[]) {
+        message
+          ..add(d.edit.toUint8List())
+          ..add(d.hash.bytes);
+      }
+    }
+
+    int sizeOf(List<Dependency>? deps) =>
+        26 + (deps?.length ?? 0) * _dependencyLength;
+
+    final queue = List.of(edits);
+    final queued = edits.toSet();
+    while (queue.isNotEmpty && !full && !_ended) {
+      final batch = queue.take(maxEditsAsked).toList();
+      queue.removeRange(0, batch.length);
+      var answers = List<List<Dependency>?>.filled(batch.length, null);
+      if (_link.mayExchange()) {
+        try {
+          final given = await _index
+              .dependenciesOf(engram, document, batch)
+              .timeout(appTime);
+          if (given.length != batch.length ||
+              given.any((d) => d != null && d.length > maxDependencies)) {
+            throw StateError('Dependencies that are not what was asked for.');
+          }
+          answers = given;
+        } on Object catch (error, stack) {
+          // As if it held none of them; and follow nothing further.
+          if (!_ended) _link.onAppError(error, stack);
+          queue.clear();
+        }
+      }
+      for (var i = 0; i < batch.length; i++) {
+        final deps = answers[i];
+        if (length + sizeOf(deps) > maxSyncMessage) {
+          full = true;
+          break;
+        }
+        add(batch[i], deps);
+        for (final d in deps ?? const <Dependency>[]) {
+          if (queued.add(d.edit)) queue.add(d.edit);
+        }
+      }
+    }
+    if (_ended) return;
+    final bytes = message.toBytes();
+    ByteData.sublistView(bytes).setUint16(17, count);
+    _answering = false;
+    _link.send(bytes);
+  }
+
+  void _onOfferThese(Uint8List message) {
+    final asked = _edits(message);
+    _startAnswering();
+    unawaited(_answerOfferThese(asked.document, asked.edits));
+  }
+
+  Future<void> _answerOfferThese(
+    DocumentId document,
+    List<OperationId> edits,
+  ) async {
+    if (_link.mayExchange()) {
+      try {
+        final entries = await _index
+            .entriesOf(engram, document, edits)
+            .timeout(appTime);
+        final held = [
+          for (var i = 0; i < edits.length; i++)
+            if (entries[i] case final entry? when entry.edit == edits[i]) entry,
+        ];
+        if (held.isNotEmpty) await _link.offer(document, held);
+      } on Object catch (error, stack) {
+        if (_ended) return;
+        if (_link.mayExchange()) _link.onAppError(error, stack);
+      }
+    }
+    if (_ended) return;
+    _answering = false;
+    _link.send(
+      Uint8List(1 + DocumentId.length)
+        ..[0] = TransportType.caughtUp
+        ..setAll(1, document.bytes),
+    );
+  }
+
   void _onVector(Uint8List message) {
     if (message.length < 19) throw _link.broken('A vector too short.');
     final count = ByteData.sublistView(message).getUint16(17);
@@ -651,6 +1202,22 @@ final class CatchUp {
   }
 }
 
+/// [items], [maxEditsAsked] at a time.
+Iterable<List<T>> _slices<T>(List<T> items) sync* {
+  for (var at = 0; at < items.length; at += maxEditsAsked) {
+    yield items.sublist(
+      at,
+      at + maxEditsAsked < items.length ? at + maxEditsAsked : items.length,
+    );
+  }
+}
+
+/// The bytes of a head: its edit ID and its record's hash.
+const _headLength = 24 + RecordHash.length;
+
+/// The bytes of a dependency: its edit ID and its record's hash.
+const _dependencyLength = 24 + RecordHash.length;
+
 /// Reads a stream of the app's, an item at a time, each within [_time]. A
 /// deadline on each step, since `Stream.timeout` doesn't fire while an
 /// `async*` stream waits inside itself.
@@ -673,6 +1240,14 @@ final class _Timed<T> {
   /// Stops reading. A stream stuck inside itself may never finish
   /// cancelling, so this doesn't wait.
   void cancel() => unawaited(_items.cancel().then((_) {}, onError: (_) {}));
+}
+
+typedef _Answer = ({OperationId edit, List<Dependency>? deps});
+
+final class _Heads {
+  const _Heads(this.heads, {required this.tooMany});
+  final List<({OperationId edit, RecordHash hash})> heads;
+  final bool tooMany;
 }
 
 final class _Page {

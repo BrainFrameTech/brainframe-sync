@@ -30,12 +30,27 @@
 //                  more only if count is at least 1
 //     13  vector   document 16, count 2 (0 to 2,048), then each writer: peer
 //                  16, clock 8, none twice: "offer me what's newer"
-//     14  caught   document 16: every offer answering the vector is answered
+//     14  caught   document 16: every offer answering a 13 or a 19 is
+//                  answered
+//     15  heads?   document 16: "your heads of this note"
+//     16  heads    document 16, more 1 (0, or 1 if over 256 and none sent),
+//                  count 2 (0 to 256), then each head: edit ID 24, record
+//                  hash 32, none twice
+//     17  deps?    document 16, count 1 (1 to 64), then each edit ID 24:
+//                  "what do these build on"
+//     18  deps     document 16, count 2 (at least 1), then each answer: edit
+//                  ID 24, held 1 (0 or 1), count 1 (0 if not held, at most
+//                  128), then each dependency: edit ID 24, record hash 32.
+//                  First the edits asked about, in order, then following on:
+//                  each a dependency named earlier, none twice; as far as
+//                  one message holds
+//     19  offer?   document 16, count 1 (1 to 64), then each edit ID 24:
+//                  "offer me these", answered by an offer and then 14
 //
-// Each side has one pull waiting at a time: 11 is answered by 12, and 13 by
-// offers and then 14. Types 7 to 9 are kept for files, and 15 to 19 for
-// walking back from the heads. Anything else, or anything out of turn,
-// breaks the protocol and closes the connection.
+// Each side has one pull waiting at a time: 11 is answered by 12, 15 by 16,
+// 17 by 18, and 13 and 19 by offers and then 14. Types 7 to 9 are kept for
+// files. Anything else, or anything out of turn, breaks the protocol and
+// closes the connection.
 //
 // Each direction carries one offer at a time. Its entries are wanted or not
 // in one answer; those wanted are granted in order, at most 4 unanswered at
@@ -187,8 +202,23 @@ abstract final class TransportType {
   /// A note's version vector: an ask for what is newer.
   static const vector = 13;
 
-  /// The end of what answers a vector.
+  /// The end of what answers a vector, or an ask for an offer.
   static const caughtUp = 14;
+
+  /// An ask for a note's heads.
+  static const headsWanted = 15;
+
+  /// A note's heads.
+  static const heads = 16;
+
+  /// An ask for what some edits build on.
+  static const dependenciesWanted = 17;
+
+  /// What some edits build on.
+  static const dependencies = 18;
+
+  /// An ask to offer some edits.
+  static const offerThese = 19;
 }
 
 /// A 32-bit half of a 64-bit number: 2 to the power 32.
