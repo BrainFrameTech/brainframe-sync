@@ -315,6 +315,56 @@ two notes' heads then differ for good, though nothing is offered. So:
   dependencies, back to edits both have, 64 IDs at a time, so a long gap
   costs a few round trips and nothing large in memory.
 
+**Settled while building it, on 2026-12-30:** the first half, buckets,
+summaries and version vectors, is built; walking back from the heads is next,
+once its order and bounds are settled.
+
+- **Summaries count accepted records only,** as agreed, like the version
+  vector. A note's summary is SHA-256 of a context string, then each head's
+  edit ID and record hash, in order of edit ID. A note with no accepted edit
+  isn't listed. So a quarantined or pending record held by both devices
+  doesn't make the note differ. One that only one device accepted still does,
+  on every connection, until both agree; each time costs a page of notes, a
+  vector each way and one offer entry, never the record.
+- **A note's bucket is the first byte of SHA-256 of a context string and its
+  ID,** not the ID's own first byte: a ULID starts with the time, so new notes
+  would crowd a few buckets. A bucket's hash is SHA-256 of a context string,
+  then each note's ID and summary in order of ID; an empty bucket is 32 zero
+  bytes.
+- **Each side pulls what it is missing.** After hello, each sends its 256
+  bucket hashes, 8 KiB. For each bucket that differs, each asks for the
+  other's notes in it, 256 at a time in order of ID, and compares them a page
+  at a time against its own. For each note it lacks or holds differently, it
+  sends its version vector; the other side offers what is newer, 64 records
+  an offer, then says it has caught up.
+- **Offers take turns.** The app's own offers and those answering a vector
+  share the one offer each direction carries, so each waits for those before
+  it, at most 8 waiting; past that, an offer is refused at once.
+- **One pull waits at a time in each direction,** so a first sync where all
+  256 buckets differ queues one ask and one reply, never 256. A second pull
+  before the first is answered breaks the protocol.
+- **A version vector names at most 2,048 writers,** 48 KiB, as agreed.
+  A device with more leaves out those it heard from longest ago; the other
+  side offers their edits again, and turning each down costs an offer entry.
+- **Each note gets one pass a connection.** A note that can't be brought in
+  step, its records refused or quarantined, is asked about once and then left
+  for the next connection, so catching up always ends.
+- **The app is asked through a `NoteIndex`:** the notes in order of ID, a
+  note's version vector, and the edits newer than a vector, in dependency
+  order. Lists are streamed and read only as far as needed, each item within
+  10 seconds. An app that fails or is too slow stops that side's pull, and its
+  answer to the other side's ends early; the connection stays up.
+- **Only members are told anything.** A side doesn't send its buckets to a
+  peer not a member, and answers a pull from one, should its standing change,
+  with an empty page or no offers.
+- **`caughtUp` needs the other side's buckets.** A peer without a note
+  index, or whose app failed to sum up its notes, never sends them; whether
+  to add a message saying so is left for later, and until then catching up
+  completes, incomplete, when the connection closes.
+- **A hostile member can make a pull long, not large.** Each page must move
+  on past the last, and every count is bounded, so it can cost time and
+  bandwidth, never memory.
+
 ### 5. Acknowledging only what is saved
 
 A record is acknowledged only once the app confirms it is stored (CLAUDE.md).
