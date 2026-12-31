@@ -17,6 +17,7 @@ import 'catch_up.dart';
 import 'engram_limits.dart';
 import 'record_budget.dart';
 import 'record_check.dart';
+import 'file_transfer.dart';
 import 'record_format.dart';
 import 'record_transport.dart';
 
@@ -49,6 +50,7 @@ final class RecordLimits {
     this.slowTimePerPiece = const Duration(seconds: 1),
     this.refusedRemembered = 1024,
     this.appTime = const Duration(seconds: 10),
+    this.fileReadTime = const Duration(seconds: 5),
   });
 
   /// How long the app has to save a record.
@@ -71,6 +73,11 @@ final class RecordLimits {
   /// How long the app has to answer each question of catching up, or to
   /// give each item a stream of them asks for.
   final Duration appTime;
+
+  /// How long the app has to say whether it holds a file asked for, or to
+  /// read its next piece: shorter than [stallTime], so the receiver hears
+  /// why it stopped rather than giving up first.
+  final Duration fileReadTime;
 }
 
 /// Why a session ended.
@@ -124,7 +131,8 @@ typedef _Piece = ({_OurOffer offer, int bit, Uint8List message});
 
 /// The most messages other than pieces waiting to be sent. An honest
 /// exchange needs about a dozen: a hello, an offer, a want, and four grants
-/// and four answers. More means the other side isn't reading while it
+/// and four answers; a file adds at most six: an ask or a start, four grants
+/// and a cancel. More means the other side isn't reading while it
 /// sends, and breaks the protocol.
 const maxQueued = 32;
 
@@ -148,7 +156,9 @@ final class RecordSession {
   /// each other version of an edit offered.
   ///
   /// With [notes], it also works out what each side is missing, and offers
-  /// what the other side lacks: see [caughtUp].
+  /// what the other side lacks: see [caughtUp]. With [files], it sends the
+  /// files the other side asks for; it asks for files either way: see
+  /// [fetchFile].
   RecordSession({
     required this._channel,
     required this.engram,
@@ -162,13 +172,8 @@ final class RecordSession {
     bool Function()? mayExchange,
     this._onOtherVersion,
     NoteIndex? notes,
+    FileStore? files,
   }) : _mayExchange = mayExchange ?? _always {
-    final hello = ByteData(14)
-      ..setUint8(0, TransportType.hello)
-      ..setUint8(1, recordFormatVersion)
-      ..setUint32(2, engramLimits.noteLimit);
-    setUint64(hello, 6, engramLimits.fileCap);
-    _queue(hello.buffer.asUint8List());
     if (notes != null) {
       _catchUp = CatchUp(
         index: notes,
@@ -185,7 +190,48 @@ final class RecordSession {
         ),
       );
     }
+    _files = FileTransfers(
+      engram: engram,
+      fileCap: engramLimits.fileCap,
+      peer: _peer,
+      budget: _budget,
+      store: files,
+      appTime: limits.appTime,
+      readTime: limits.fileReadTime,
+      stallTime: limits.stallTime,
+      slowTime: limits.slowTime,
+      slowTimePerPiece: limits.slowTimePerPiece,
+      link: FileLink(
+        send: _queue,
+        poke: _poke,
+        mayExchange: _mayExchange,
+        onAppError: _onAppError,
+        broken: _Broken.new,
+        engramKey: (id) => _checker.engramKey(engram, id),
+      ),
+    );
+    // Queued once everything it may end is made: a send can fail at once.
+    final hello = ByteData(14)
+      ..setUint8(0, TransportType.hello)
+      ..setUint8(1, recordFormatVersion)
+      ..setUint32(2, engramLimits.noteLimit);
+    setUint64(hello, 6, engramLimits.fileCap);
+    _queue(hello.buffer.asUint8List());
     unawaited(_read());
+  }
+
+  late final FileTransfers _files;
+
+  /// Asks the other side for [want], and writes it through [target]:
+  /// picking up after what the target holds, checking that, and checking
+  /// the file whole against its SHA-256 once it has arrived.
+  ///
+  /// One file arrives at a time on a session; asking for a second while
+  /// one does is a [StateError], and so is asking a peer that is no longer
+  /// a member, or for a file under a key this device doesn't hold.
+  Future<FileResult> fetchFile(FileWant want, FileTarget target) async {
+    await Future.any([_helloSeen.future, done]);
+    return _files.fetch(want, target);
   }
 
   CatchUp? _catchUp;
@@ -210,6 +256,7 @@ final class RecordSession {
     RecordLimits limits = const RecordLimits(),
     void Function(OtherVersion seen)? onOtherVersion,
     NoteIndex? notes,
+    FileStore? files,
   }) {
     if (connection.standing != Standing.member) {
       throw ArgumentError.value(
@@ -232,6 +279,7 @@ final class RecordSession {
       mayExchange: () => connection.standing == Standing.member,
       onOtherVersion: onOtherVersion,
       notes: notes,
+      files: files,
     );
   }
 
@@ -273,6 +321,20 @@ final class RecordSession {
   var _writing = false;
   Completer<void>? _wake;
   Future<_Piece?>? _piece;
+  Future<FilePiece?>? _filePiece;
+
+  // Whether a source of pieces had none when last asked; a poke asks again.
+  // Each is asked with the count of pokes then, so one that answers "none"
+  // after a poke is asked again.
+  var _recordsIdle = false;
+  var _filesIdle = false;
+  var _pokes = 0;
+  var _recordsAsked = 0;
+  var _filesAsked = 0;
+
+  // Whether a file's piece goes next, when both are ready, so neither
+  // starves the other.
+  var _fileTurn = false;
 
   void _queue(Uint8List message) {
     if (isEnded) return;
@@ -282,6 +344,9 @@ final class RecordSession {
   }
 
   void _poke() {
+    _pokes++;
+    _recordsIdle = false;
+    _filesIdle = false;
     final wake = _wake;
     if (wake != null && !wake.isCompleted) wake.complete();
     unawaited(_pump());
@@ -289,7 +354,7 @@ final class RecordSession {
 
   // The one writer. Messages other than pieces go first, and never wait on
   // the app: while the next piece is being read from it, the writer still
-  // sends whatever else is queued.
+  // sends whatever else is queued. Records' and files' pieces take turns.
   Future<void> _pump() async {
     if (_writing) return;
     _writing = true;
@@ -299,32 +364,62 @@ final class RecordSession {
           await _channel.send(_control.removeFirst());
           continue;
         }
-        final piece = _piece ??= _nextPiece();
+        if (!_recordsIdle && _piece == null) {
+          _recordsAsked = _pokes;
+          _piece = _nextPiece();
+        }
+        if (!_filesIdle && _filePiece == null) {
+          _filesAsked = _pokes;
+          _filePiece = _files.nextPiece();
+        }
+        final record = _recordsIdle ? null : _piece;
+        final file = _filesIdle ? null : _filePiece;
+        if (record == null && file == null) break;
         final wake = _wake = Completer<void>();
+        // While both have pieces coming, the one whose turn it is goes next,
+        // so neither starves the other however quickly it reads.
+        final takeFile = file != null && (record == null || _fileTurn);
         final ready = await Future.any([
-          piece.then((_) => true),
-          wake.future.then((_) => false),
+          if (takeFile) file.then((_) => 2) else record!.then((_) => 1),
+          wake.future.then((_) => 0),
         ]);
         _wake = null;
-        if (!ready) continue;
-        _piece = null;
-        final next = await piece;
-        if (next == null || isEnded) break;
-        // Read before its record was dropped, or before a new offer was
-        // queued ahead of it: a piece of a record answered is never sent.
-        if (!identical(next.offer, _ours) ||
-            next.offer.answered.contains(next.bit)) {
-          continue;
+        if (ready == 1) {
+          _piece = null;
+          final next = await record!;
+          if (isEnded) break;
+          if (next == null) {
+            _recordsIdle = _pokes == _recordsAsked;
+            continue;
+          }
+          // Read before its record was dropped, or before a new offer was
+          // queued ahead of it: a piece of a record answered is never sent.
+          if (!identical(next.offer, _ours) ||
+              next.offer.answered.contains(next.bit)) {
+            continue;
+          }
+          _fileTurn = true;
+          await _channel.send(next.message);
+        } else if (ready == 2) {
+          _filePiece = null;
+          final next = await file!;
+          if (isEnded) break;
+          if (next == null) {
+            _filesIdle = _pokes == _filesAsked;
+            continue;
+          }
+          if (!_files.stillWanted(next)) continue;
+          _fileTurn = false;
+          await _channel.send(next.message);
         }
-        await _channel.send(next.message);
       }
     } on Object {
       _end(SessionEnd.lost);
     } finally {
       _writing = false;
     }
-    if (!isEnded &&
-        (_control.isNotEmpty || _toSend.isNotEmpty || _sending != null)) {
+    // Poked while it was stopping.
+    if (!isEnded && (_control.isNotEmpty || !_recordsIdle || !_filesIdle)) {
       unawaited(_pump());
     }
   }
@@ -879,6 +974,9 @@ final class RecordSession {
         _onPiece(message);
       case TransportType.answer:
         _onAnswer(message);
+      case >= TransportType.fileWanted && <= TransportType.filePiece:
+      case >= TransportType.fileGrant && <= TransportType.fileFailed:
+        _files.handle(message);
       case >= TransportType.buckets && <= TransportType.offerThese:
         if (_catchUp case final catchUp?) {
           catchUp.handle(message);
@@ -911,6 +1009,7 @@ final class RecordSession {
     _sending = null;
     _ours?.done.completeErrorIfOpen(SessionEnded(reason));
     _catchUp?.end();
+    _files.end();
     final wake = _wake;
     if (wake != null && !wake.isCompleted) wake.complete();
     _channel.close();

@@ -517,10 +517,57 @@ is an ordinary edit record, and this is about moving the bytes.
   so the receiver knows each piece's exact length and which is last.
 - **Test vectors pin the name and sealed pieces of a one-piece and a
   two-piece file,** worked out apart from this package, in Python.
-- **Open, for the transfer:** whether a request names the key by its ID,
-  so the sender knows which key names and seals the file; and whether a
-  receiver holding a part that isn't on a piece boundary starts again or
-  goes back to the last boundary.
+
+**Settled while building the transfer, on 2026-12-31:**
+
+- **The ask names the key by its ID** (agreed): the sender looks up the
+  file under that key's name, and seals it under that key. A sender without
+  the key, the file, or the file at that size says it doesn't hold it. Key
+  rotation stays out (N89), but needs no change to the wire.
+- **A part held off a piece boundary goes back to the last boundary**
+  (agreed): the app is told to keep only that much, and loses at most one
+  piece. A part longer than the file can't be of it, and starts again. A
+  file held whole is only checked, and nothing is asked.
+- **The part held is hashed only once the sender says it holds the file,**
+  so a device that lacks it costs nothing to ask.
+- **A piece that doesn't open stops that file alone** (agreed): the
+  receiver cancels it and keeps what was written, and the connection stays
+  up for records and other files, as for a rejected record.
+- **Every interruption keeps what was written:** a stall, a cancel, a
+  failure on either side, the session ending. The app hears how much, to
+  pick up from, there or from another device.
+- **The receiver sets the pace:** the next piece is granted only once the
+  one before is written, at most four ahead, so a slow disk slows the
+  sender. Its stall clock runs only while a piece or the answer is owed: a
+  slow disk isn't a stall.
+- **A file arriving too slowly is stopped, as a record is** (agreed): after
+  10 seconds and 1 more for each 16 KiB still to come, about 16 KiB a
+  second, so a member can't hold one of the four places by sending slowly.
+  That clock, too, runs only while a piece is owed, and what arrived is
+  kept.
+- **The sender has 5 seconds** to say whether it holds the file, both of
+  its questions to the app together, and 5 to read each piece: less than
+  the receiver's 10, so the receiver hears why a file stopped.
+- **The pure-Dart SHA-256** hashes as the bytes pass. The default one may
+  be swapped for a platform's that holds every byte until the end.
+- **A member's hostile first part is caught only at the end:** what a
+  receiver held already isn't sealed, so a bad part, from a hostile member
+  or a broken disk, shows only in the final hash, as "differs".
+- **One file is sent at a time on a connection,** and one ask may wait while
+  a cancelled one unwinds; anything more breaks the protocol, so a member
+  can't make the app open files faster than it reads them.
+- **Pieces of files and records take turns** at the writer, after every
+  other message: while both have a piece coming, the one whose turn it is
+  goes next, so neither starves the other however quickly it reads. The
+  cost: each waits on the other's read, up to 5 seconds for a file's piece,
+  and up to the receiver's 10-second stall for a record's, whose read has no
+  deadline of its own on the sender.
+- **The app can't stop a file it asked for,** short of closing the
+  connection; that is for later.
+- **The rules every peer must follow are N130** in brainframe's review
+  notes.
+- **Unopened pieces are bounded** at four a file, four files arriving: about
+  1 MiB in all.
 
 ### 8. Limits
 
@@ -533,8 +580,11 @@ is an ordinary edit record, and this is about moving the bytes.
 | Time for the app to save a record | 30 s | Question 5 |
 | Note summaries in one message, comparing buckets | 256 | About 12 KB; the next page waits for the answer |
 | Edit IDs in one offer | 64, one offer waiting at a time | About 3.8 KB, at 60 bytes an entry |
-| Files arriving at once | 4 across all connections, one per peer | Each holds one of the app's sinks open |
-| Pieces of a file granted ahead | 4 | Question 3 |
+| Files arriving at once | 4 across all connections, one per peer, none from two | Each holds one of the app's sinks open, and up to 4 sealed pieces |
+| Pieces of a file granted ahead | 4, each once the one before is written | The app's disk sets the pace |
+| Files sent at once | 1 a connection, and one ask waiting after a cancel | A member can't open files faster than they are read |
+| Time for the sender's app to answer or read a piece | 5 s | Less than the 10 s stall, so the receiver hears why |
+| A file that arrives too slowly | Stopped after 10 s + 1 s for each 16 KiB to come, counted while a piece is owed | As for records; what arrived is kept |
 | A file's piece | 65,500 bytes, 65,516 sealed | One sync message, less its type and number and STREAM's tag |
 | A record or file that stops arriving | Dropped after 10 s with no piece | So a stalled one frees its place |
 | A record that arrives too slowly | Dropped after 10 s + 1 s for each 16 KiB, about 3 minutes in full | A piece every 9 s would otherwise hold its place for minutes |
