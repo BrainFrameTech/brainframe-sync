@@ -13,6 +13,7 @@ import '../connection/ensemble_id.dart';
 import '../connection/message_channel.dart';
 import '../crdt_types.dart';
 import 'document_id.dart';
+import 'catch_up.dart';
 import 'engram_limits.dart';
 import 'record_budget.dart';
 import 'record_check.dart';
@@ -47,6 +48,7 @@ final class RecordLimits {
     this.slowTime = const Duration(seconds: 10),
     this.slowTimePerPiece = const Duration(seconds: 1),
     this.refusedRemembered = 1024,
+    this.appTime = const Duration(seconds: 10),
   });
 
   /// How long the app has to save a record.
@@ -65,6 +67,10 @@ final class RecordLimits {
   /// offer them again. Past that the oldest is forgotten, and offered again
   /// at a cost of 60 bytes.
   final int refusedRemembered;
+
+  /// How long the app has to answer each question of catching up, or to
+  /// give each item a stream of them asks for.
+  final Duration appTime;
 }
 
 /// Why a session ended.
@@ -122,6 +128,10 @@ typedef _Piece = ({_OurOffer offer, int bit, Uint8List message});
 /// sends, and breaks the protocol.
 const maxQueued = 32;
 
+/// The most offers waiting their turn on a session, the app's and those of
+/// catching up together.
+const maxOffersWaiting = 8;
+
 /// Moves records over one connection, both ways: offers what the app gives
 /// it, takes what the other side offers, and answers each record only once
 /// the app has saved it.
@@ -136,6 +146,9 @@ final class RecordSession {
   ///
   /// Records move only while [mayExchange] says so. [onOtherVersion] hears of
   /// each other version of an edit offered.
+  ///
+  /// With [notes], it also works out what each side is missing, and offers
+  /// what the other side lacks: see [caughtUp].
   RecordSession({
     required this._channel,
     required this.engram,
@@ -148,6 +161,7 @@ final class RecordSession {
     this.limits = const RecordLimits(),
     bool Function()? mayExchange,
     this._onOtherVersion,
+    NoteIndex? notes,
   }) : _mayExchange = mayExchange ?? _always {
     final hello = ByteData(14)
       ..setUint8(0, TransportType.hello)
@@ -155,8 +169,33 @@ final class RecordSession {
       ..setUint32(2, engramLimits.noteLimit);
     setUint64(hello, 6, engramLimits.fileCap);
     _queue(hello.buffer.asUint8List());
+    if (notes != null) {
+      _catchUp = CatchUp(
+        index: notes,
+        engram: engram,
+        appTime: limits.appTime,
+        link: CatchUpLink(
+          send: _queue,
+          offer: offer,
+          mayExchange: _mayExchange,
+          onAppError: _onAppError,
+          broken: _Broken.new,
+          ended: done,
+        ),
+      );
+    }
     unawaited(_read());
   }
+
+  CatchUp? _catchUp;
+
+  /// Completes once this device has pulled what it was missing on this
+  /// connection, or as much as it could; null without a [NoteIndex].
+  ///
+  /// It needs the other side's buckets, which a peer without a note index,
+  /// or one whose app failed to sum up its notes, never sends; then it
+  /// completes, incomplete, only when the session ends.
+  Future<CatchUpResult>? get caughtUp => _catchUp?.done;
 
   /// Runs over [connection], while it is to a member: an invited peer is
   /// sent no records, and takes none.
@@ -169,6 +208,7 @@ final class RecordSession {
     required void Function(Object error, StackTrace stack) onAppError,
     RecordLimits limits = const RecordLimits(),
     void Function(OtherVersion seen)? onOtherVersion,
+    NoteIndex? notes,
   }) {
     if (connection.standing != Standing.member) {
       throw ArgumentError.value(
@@ -190,6 +230,7 @@ final class RecordSession {
       // Its standing can change while it stays open.
       mayExchange: () => connection.standing == Standing.member,
       onOtherVersion: onOtherVersion,
+      notes: notes,
     );
   }
 
@@ -294,17 +335,21 @@ final class RecordSession {
   _Sending? _sending;
   final _refused = <_Key>{};
 
+  /// The offer whose turn ends last: each waits for the one before.
+  Future<void> _lastTurn = Future.value();
+  var _offersWaiting = 0;
+
   /// Offers [entries], records of edits to [document], and completes with
   /// what became of each, in order, once every one wanted is answered.
   ///
-  /// One offer at a time: a second, before the first completes, is a
+  /// One offer goes at a time, so each waits for those before it, its own
+  /// and those of catching up; more than [maxOffersWaiting] waiting is a
   /// [StateError], and so is one to a peer no longer a member. Throws
   /// [SessionEnded] if the session ends first.
   Future<List<RecordAnswer>> offer(
     DocumentId document,
     List<OfferEntry> entries,
   ) async {
-    if (_ours != null) throw StateError('An offer is already waiting.');
     if (entries.isEmpty || entries.length > maxOfferEntries) {
       throw ArgumentError.value(
         entries.length,
@@ -321,6 +366,26 @@ final class RecordSession {
         );
       }
     }
+    if (_offersWaiting >= maxOffersWaiting) {
+      throw StateError('Too many offers are waiting.');
+    }
+    final before = _lastTurn;
+    final turn = Completer<void>();
+    _lastTurn = turn.future;
+    _offersWaiting++;
+    try {
+      await before;
+      _offersWaiting--;
+      return await _offerNow(document, entries);
+    } finally {
+      turn.complete();
+    }
+  }
+
+  Future<List<RecordAnswer>> _offerNow(
+    DocumentId document,
+    List<OfferEntry> entries,
+  ) async {
     if (isEnded) throw SessionEnded(await done);
     if (!_mayExchange()) {
       throw StateError('The other peer is not a member now.');
@@ -813,6 +878,13 @@ final class RecordSession {
         _onPiece(message);
       case TransportType.answer:
         _onAnswer(message);
+      case >= TransportType.buckets && <= TransportType.caughtUp:
+        if (_catchUp case final catchUp?) {
+          catchUp.handle(message);
+        } else if (message[0] != TransportType.buckets) {
+          // Every pull follows our buckets, which we never send.
+          throw const _Broken('A pull, unasked.');
+        }
       default:
         throw const _Broken('An unknown message, or hello twice.');
     }
@@ -837,6 +909,7 @@ final class RecordSession {
     }
     _sending = null;
     _ours?.done.completeErrorIfOpen(SessionEnded(reason));
+    _catchUp?.end();
     final wake = _wake;
     if (wake != null && !wake.isCompleted) wake.complete();
     _channel.close();

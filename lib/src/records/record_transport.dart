@@ -19,9 +19,23 @@
 //      5  piece    entry 1, then 1 to 65,516 bytes of that record
 //      6  answer   entry 1, outcome 1, reason 1
 //
-// Types 7 to 9 are kept for files and 10 to 19 for finding what each side is
-// missing. Anything else, or anything out of turn, breaks the protocol and
-// closes the connection.
+// Finding what each side is missing (question 4, catch_up.dart):
+//
+//     10  buckets  256 bucket hashes of 32: sent once, after hello, by a
+//                  side that will answer pulls
+//     11  notes?   bucket 1, flag 1 (0, or 1 if a note follows), note 16
+//                  (zeros if none): "your notes in it after this one"
+//     12  notes    bucket 1, more 1 (0 or 1), count 2 (0 to 256), then each
+//                  note: document 16, summary 32, in order of document,
+//                  more only if count is at least 1
+//     13  vector   document 16, count 2 (0 to 2,048), then each writer: peer
+//                  16, clock 8, none twice: "offer me what's newer"
+//     14  caught   document 16: every offer answering the vector is answered
+//
+// Each side has one pull waiting at a time: 11 is answered by 12, and 13 by
+// offers and then 14. Types 7 to 9 are kept for files, and 15 to 19 for
+// walking back from the heads. Anything else, or anything out of turn,
+// breaks the protocol and closes the connection.
 //
 // Each direction carries one offer at a time. Its entries are wanted or not
 // in one answer; those wanted are granted in order, at most 4 unanswered at
@@ -160,6 +174,21 @@ abstract final class TransportType {
 
   /// What became of a record sent.
   static const answer = 6;
+
+  /// Every bucket's hash.
+  static const buckets = 10;
+
+  /// An ask for a page of a bucket's notes.
+  static const notesWanted = 11;
+
+  /// A page of a bucket's notes.
+  static const notes = 12;
+
+  /// A note's version vector: an ask for what is newer.
+  static const vector = 13;
+
+  /// The end of what answers a vector.
+  static const caughtUp = 14;
 }
 
 /// A 32-bit half of a 64-bit number: 2 to the power 32.
