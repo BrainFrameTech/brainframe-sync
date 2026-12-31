@@ -33,6 +33,27 @@ Future<SealedRecord> sealEditRecord({
   required EngramKey key,
   required SigningKeyPair signer,
   required EngramLimits limits,
+}) => sealEditRecordWithNonce(
+  engram: engram,
+  document: document,
+  change: change,
+  dependencies: dependencies,
+  key: key,
+  signer: signer,
+  limits: limits,
+);
+
+/// [sealEditRecord], with the body's nonce from [nonce] rather than chosen
+/// at random. For test vectors only, and not exported: a nonce used twice
+/// under the engram key breaks the encryption of both records.
+Future<SealedRecord> sealEditRecordWithNonce({
+  required EnsembleId engram,
+  required DocumentId document,
+  required Change change,
+  required Map<OperationId, RecordHash> dependencies,
+  required EngramKey key,
+  required SigningKeyPair signer,
+  required EngramLimits limits,
   List<int> Function()? nonce,
 }) async {
   if (dependencies.length != change.deps.length ||

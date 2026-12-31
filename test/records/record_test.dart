@@ -213,7 +213,7 @@ void main() {
       // Ed25519 is deterministic, so a fixed key, nonce and change give fixed
       // bytes. If this fails, format 0 changed.
       final dependency = editAt(1);
-      final sealed = await sealEditRecord(
+      final sealed = await sealEditRecordWithNonce(
         engram: engram,
         document: document,
         change: changeOf(editAt(2), {dependency}, 4),

@@ -6,7 +6,7 @@ import 'dart:typed_data';
 
 /// A note's identity: the 16 bytes of its ULID, which BrainFrame also hands
 /// to `crdt_lf` as the document ID.
-final class DocumentId {
+final class DocumentId implements Comparable<DocumentId> {
   /// Wraps [bytes], exactly [length] of them.
   DocumentId(List<int> bytes) : bytes = Uint8List.fromList(bytes) {
     if (bytes.length != length) {
@@ -68,6 +68,17 @@ final class DocumentId {
 
   @override
   int get hashCode => Object.hashAll(bytes);
+
+  /// Orders IDs by their bytes, the order a note index lists notes in, and
+  /// that of their ULIDs too.
+  @override
+  int compareTo(DocumentId other) {
+    for (var i = 0; i < length; i++) {
+      final difference = bytes[i] - other.bytes[i];
+      if (difference != 0) return difference;
+    }
+    return 0;
+  }
 
   @override
   String toString() => 'DocumentId(${toUlid()})';

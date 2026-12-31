@@ -110,7 +110,7 @@ final class SessionEnded implements Exception {
   String toString() => 'SessionEnded(${reason.name})';
 }
 
-/// Another device offered a version of [edit] other than the one held: the
+/// Another device offered a version of an edit other than the one held: the
 /// sign of a removed or misbehaving writer that 06 calls conflicting. Only a
 /// warning, since an offer isn't signed; the record isn't fetched.
 typedef OtherVersion = ({
@@ -159,6 +159,11 @@ final class RecordSession {
   /// what the other side lacks: see [caughtUp]. With [files], it sends the
   /// files the other side asks for; it asks for files either way: see
   /// [fetchFile].
+  ///
+  /// An app runs sessions with [RecordSession.over], which checks that the
+  /// other side is a member. This one takes any channel, for tests, and
+  /// checks membership only through [mayExchange], which by default lets
+  /// everyone through.
   RecordSession({
     required this._channel,
     required this.engram,

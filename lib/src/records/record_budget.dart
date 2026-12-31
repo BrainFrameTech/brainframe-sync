@@ -11,6 +11,9 @@ import 'engram_limits.dart';
 /// once it has answered, so what is held for records being received, checked
 /// or saved never passes [total], and no one peer holds more than [perPeer]:
 /// one full-size record. One budget serves every connection.
+///
+/// The app makes one and gives it to every [RecordSession]; it calls none of
+/// its other methods, which the sessions use to share it.
 final class RecordBudget {
   /// A budget of [total] bytes, at most [perPeer] of them for one peer.
   RecordBudget({
