@@ -254,7 +254,8 @@ receiver that falls behind stops reading, so data never piles up in memory.
 
 Each message starts with a byte for its type, which is part of the protocol
 too: 0 for a ping, 1 for "ready", 2 for a sync message. A ping and "ready" carry
-nothing else, so the app's largest message is 65,534 bytes. Anything else ends
+nothing else, so the app's largest message is 65,518 bytes: the Noise maximum
+less its 16-byte tag and the type byte. Anything else ends
 the connection: an unknown type, "ready" from the higher key or sent twice, or a
 sync message before "ready".
 

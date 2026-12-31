@@ -21,6 +21,7 @@ import 'ensemble_id.dart';
 import 'handshake.dart';
 import 'limits.dart';
 import 'line.dart';
+import 'message_channel.dart';
 import 'noise.dart';
 import 'secure_link.dart';
 
@@ -36,7 +37,7 @@ const _syncType = 2;
 ///
 /// The app may send only once it is [isReady]. Until then, the other peer
 /// hasn't chosen it, and it may be closed as a duplicate.
-final class Connection {
+final class Connection implements MessageChannel {
   /// Takes over [line], reading it through [input] alone.
   ///
   /// If [chooses], this end has the lower key: it sends "ready" at once, and
@@ -138,6 +139,7 @@ final class Connection {
   /// connection isn't ready or closes first, or if
   /// [ConnectionLimits.unsentMessages] haven't left yet: await each send, or
   /// wait for [unsent] to fall.
+  @override
   Future<void> send(List<int> message) {
     if (message.length > maxSyncMessage) {
       throw ArgumentError.value(
@@ -159,6 +161,7 @@ final class Connection {
   ///
   /// Only one call can wait at a time. Nothing more is read until it is
   /// called, so a slow app holds up the other peer rather than filling memory.
+  @override
   Future<Uint8List?> receive() {
     if (_receiver != null) throw StateError('Already waiting for a message.');
     final waiting = _waiting;
@@ -178,6 +181,7 @@ final class Connection {
   var _wasLost = false;
 
   /// Closes the connection at once, on purpose: nothing calls again for it.
+  @override
   void close() {
     if (isClosed) return;
     _closed.complete();
