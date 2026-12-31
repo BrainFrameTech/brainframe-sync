@@ -200,7 +200,7 @@ Also decided:
 
 ### 3. Records larger than a message
 
-A connection message holds at most 65,534 bytes, so a full record takes about
+A connection message holds at most 65,518 bytes, so a full record takes about
 50 messages, and a large file thousands.
 
 **Decided on 2026-12-28: a record and a file take turns.** Each direction of a
@@ -214,6 +214,61 @@ only once the receiver grants it, after taking it from an offer and finding
 room in its budget; a file's pieces, 4 ahead of what the receiver has. So a
 receiver never waits by leaving the connection unread, which would hold up
 pings and trip the 90 seconds of silence.
+
+**Settled while building it, on 2026-12-30.** The code is in
+`lib/src/records/record_session.dart` and `record_transport.dart`; question 4
+will drive it.
+
+- **Each side opens with hello,** as agreed: its record format version, and
+  the engram's note limit and file cap. Any difference closes the
+  connection, so two devices that would refuse each other's records never
+  start, and the app hears why.
+- **An offer entry carries the record's length,** as agreed: 60 bytes, the
+  edit ID, the record's hash and 4 bytes of length. So a receiver knows
+  what it reserves when it grants. Both sides share the engram's limits, so
+  an offer of a record of no bytes, or larger than the engram allows, breaks
+  the protocol.
+- **One offer at a time in each direction.** An offer is answered once with
+  the entries wanted, and ends with the last of their answers; then the next
+  may follow. So at most 64 records are in play per direction.
+- **Not wanted:** an edit the app holds under any hash, one already on its
+  way from another device, one named twice in the offer, one larger than
+  this device could ever hold, or all of them if the app can't say what it
+  holds in time. So a record two devices offer at once is sent once, and the
+  other offer costs 60 bytes.
+- **Another version of an edit held is not fetched, but the app is told,**
+  as agreed: which note, which edit, and both hashes. It is a warning, not
+  proof, since an offer isn't signed; whether to fetch the signed header as
+  proof, and how the app then holds two versions, is a protocol question
+  for brainframe's review notes.
+- **Records are checked and saved one at a time on a connection,** in the
+  order they arrive. They come in dependency order, so each must be saved
+  before the next is checked against it, or it would be reported pending.
+  Up to 4 more may arrive meanwhile.
+- **The sender reads each record from the app as it sends,** as agreed, a
+  piece of at most 65,516 bytes at a time: a sync message holds 65,518. The
+  whole record is never held on the sending side.
+- **A record that stalls or arrives too slowly is dropped, and the
+  connection stays up,** as agreed. The receiver answers it refused as
+  stalled and frees its place; the sender stops sending it and won't offer
+  it again on that connection, so a link too slow for one large record still
+  carries the rest. Pieces of it already on the way carry its number, so
+  they are thrown away, though never more than it had left.
+- **Replies are capped at 32 waiting to be sent.** An honest exchange needs
+  about a dozen; a peer that sends offers without reading the answers breaks
+  the protocol.
+- **A record being checked or saved stays counted** when its connection
+  closes, until that finishes, so closing and calling again can't make a
+  device hold more than its budget.
+- **The budget is shared by every connection,** each peer counted by its
+  connection key, so its two connections share one part. A record's length
+  is reserved when it is granted and freed once it is answered, or when its
+  connection closes.
+- **Only members exchange records.** An invited peer's connection carries
+  none, and a member who becomes invited is sent and given no more.
+- **Every peer must share** the message types, 64 entries an offer and 4
+  records unanswered; each device may choose its deadlines and how many
+  refusals it remembers, 1,024 by default.
 
 ### 4. Working out what each side is missing
 
@@ -325,7 +380,7 @@ is an ordinary edit record, and this is about moving the bytes.
   whether the engram holds a file it already knows.
 - **The size comes first,** and the receiver refuses the file at once if it is
   over the engram's file cap or differs from the size in the record.
-- **Sealed in pieces of about 64 KiB with the STREAM construction,** as `age`
+- **Sealed in pieces of up to 65,516 bytes with the STREAM construction,** as `age`
   does: the file starts with a random 16-byte salt, its own key is derived
   from the engram key and the salt with HKDF-SHA256, and each piece's nonce is
   its number and a flag marking the last. Nonces repeat across files but never
@@ -353,7 +408,7 @@ is an ordinary edit record, and this is about moving the bytes.
 | Edit IDs in one offer | 64, one offer waiting at a time | About 3.5 KB |
 | Files arriving at once | 4 across all connections, one per peer | Each holds one of the app's sinks open |
 | Pieces of a file granted ahead | 4 | Question 3 |
-| A file's piece | 64 KiB | One message |
+| A file's piece | 65,516 bytes, less STREAM's tag | One sync message, less its type and number |
 | A record or file that stops arriving | Dropped after 10 s with no piece | So a stalled one frees its place |
 | A record that arrives too slowly | Dropped after 10 s + 1 s for each 16 KiB, about 3 minutes in full | A piece every 9 s would otherwise hold its place for minutes |
 

@@ -44,6 +44,10 @@ final class EngramLimits {
   /// The room a record's header has: the largest is about 7.4 KB.
   static const headerRoom = 8 * 1024;
 
+  /// The largest record any engram allows: about 3 MiB.
+  static const mostRecordCap =
+      mostNoteLimit * bodyBytesPerNoteByte + headerRoom;
+
   /// The largest note's Markdown text, in bytes of UTF-8. Not files: see
   /// [fileCap].
   final int noteLimit;

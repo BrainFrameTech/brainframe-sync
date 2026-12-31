@@ -326,12 +326,7 @@ final class RecordChecker {
 
     // What is held already, of it and what it builds on: one question.
     final edits = [header.edit, for (final d in header.dependencies) d.edit];
-    final held = await _ask(() => _policy.held(engram, header.document, edits));
-    if (held.length != edits.length) {
-      throw RecordCheckUnanswered(
-        'The app answered about ${held.length} edits, not ${edits.length}.',
-      );
-    }
+    final held = await this.held(engram, header.document, edits);
     if (held[0] case final mine?) {
       return mine == hash
           ? verdict(Verdict.duplicate, VerdictReason.alreadyHeld)
@@ -410,6 +405,25 @@ final class RecordChecker {
       );
     }
     return verdict(Verdict.accepted, VerdictReason.checksOut, change: change);
+  }
+
+  /// What the app holds under each of [edits] to [document], asked within
+  /// the same limits as the questions about a record.
+  ///
+  /// Throws [RecordCheckUnanswered] if the app couldn't answer in time, or
+  /// answered about another number of edits.
+  Future<List<RecordHash?>> held(
+    EnsembleId engram,
+    DocumentId document,
+    List<OperationId> edits,
+  ) async {
+    final held = await _ask(() => _policy.held(engram, document, edits));
+    if (held.length != edits.length) {
+      throw RecordCheckUnanswered(
+        'The app answered about ${held.length} edits, not ${edits.length}.',
+      );
+    }
+    return held;
   }
 
   // Asks the app, within the time and the number waiting allowed. A question
