@@ -16,6 +16,7 @@ final class RecordBudget {
   RecordBudget({
     this.total = defaultTotal,
     this.perPeer = EngramLimits.mostRecordCap,
+    this.files = defaultFiles,
   }) {
     if (perPeer < 1 || perPeer > total) {
       throw ArgumentError.value(perPeer, 'perPeer', 'must be from 1 to total');
@@ -25,8 +26,15 @@ final class RecordBudget {
   /// 16 MiB: about five full-size records.
   static const defaultTotal = 16 << 20;
 
+  /// The most files arriving at once, across every connection.
+  static const defaultFiles = 4;
+
   /// The most held at once.
   final int total;
+
+  /// The most files arriving at once: each holds one of the app's sinks
+  /// open, and up to four sealed pieces, 256 KiB.
+  final int files;
 
   /// The most one peer may hold at once.
   final int perPeer;
@@ -94,6 +102,29 @@ final class RecordBudget {
 
   /// How many records are claimed.
   int get claimed => _arriving.length;
+
+  final _filesArriving = <Object, Object>{};
+
+  /// Claims [file], a key naming one file in one engram, for [peer] to
+  /// send, and says whether there was room: at most [files] at once, one
+  /// from each peer, and none from two.
+  bool claimFile(Object peer, Object file) {
+    if (_filesArriving.length >= files ||
+        _filesArriving.containsKey(peer) ||
+        _filesArriving.containsValue(file)) {
+      return false;
+    }
+    _filesArriving[peer] = file;
+    return true;
+  }
+
+  /// Frees [file], claimed for [peer], once it has arrived or stopped.
+  void releaseFile(Object peer, Object file) {
+    if (_filesArriving[peer] == file) _filesArriving.remove(peer);
+  }
+
+  /// How many files are arriving.
+  int get filesArriving => _filesArriving.length;
 
   /// Calls [retry] once, the next time anything is freed.
   void whenFreed(void Function() retry) => _waiting.add(retry);

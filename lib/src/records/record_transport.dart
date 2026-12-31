@@ -47,9 +47,28 @@
 //     19  offer?   document 16, count 1 (1 to 64), then each edit ID 24:
 //                  "offer me these", answered by an offer and then 14
 //
+// Moving files (question 7, file_transfer.dart), sealed as file_seal.dart
+// does; transfer is a number the receiver chooses for each file it asks for:
+//
+//      7  file?    transfer 1, key ID 16, file name 32, size 8, first piece 4
+//                  (below the file's piece count): "send me this file"
+//      8  start    transfer 1, held 1 (0 or 1), then salt 16 if held
+//      9  fpiece   transfer 1, then the next piece sealed, 16 to 65,516
+//     20  fgrant   transfer 1, count 1: that many more pieces, at most 4
+//                  granted and not sent, none past the last
+//     21  cancel   transfer 1: the receiver stops the file
+//     22  failed   transfer 1: the sender couldn't go on
+//
+// Each direction carries one file at a time: an ask while one is being sent
+// breaks the protocol, unless that one was cancelled, and then only one
+// waits. What crosses a file's end is dropped, if it names the file just
+// ended and is no more than it could be: its start, the pieces granted and
+// a failure, after a cancel; four grants and a cancel, after the last piece
+// or a failure. A piece that doesn't open stops that file alone.
+//
 // Each side has one pull waiting at a time: 11 is answered by 12, 15 by 16,
-// 17 by 18, and 13 and 19 by offers and then 14. Types 7 to 9 are kept for
-// files. Anything else, or anything out of turn, breaks the protocol and
+// 17 by 18, and 13 and 19 by offers and then 14. Anything else, or anything
+// out of turn, breaks the protocol and
 // closes the connection.
 //
 // Each direction carries one offer at a time. Its entries are wanted or not
@@ -190,6 +209,15 @@ abstract final class TransportType {
   /// What became of a record sent.
   static const answer = 6;
 
+  /// An ask for a file.
+  static const fileWanted = 7;
+
+  /// Whether the file asked for is held, and its salt.
+  static const fileStart = 8;
+
+  /// A sealed piece of a file.
+  static const filePiece = 9;
+
   /// Every bucket's hash.
   static const buckets = 10;
 
@@ -219,6 +247,15 @@ abstract final class TransportType {
 
   /// An ask to offer some edits.
   static const offerThese = 19;
+
+  /// More pieces of a file granted.
+  static const fileGrant = 20;
+
+  /// The receiver stops a file.
+  static const fileCancel = 21;
+
+  /// The sender couldn't go on with a file.
+  static const fileFailed = 22;
 }
 
 /// A 32-bit half of a 64-bit number: 2 to the power 32.

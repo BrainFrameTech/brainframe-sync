@@ -426,6 +426,13 @@ final class RecordChecker {
     return held;
   }
 
+  /// The engram key known as [id], asked within the same limits as the
+  /// questions about a record; null if this device doesn't hold it.
+  ///
+  /// Throws [RecordCheckUnanswered] if the app couldn't answer in time.
+  Future<EngramKey?> engramKey(EnsembleId engram, KeyId id) =>
+      _ask(() => _policy.engramKey(engram, id));
+
   // Asks the app, within the time and the number waiting allowed. A question
   // given up on still counts until the app answers it.
   Future<T> _ask<T>(Future<T> Function() question) async {

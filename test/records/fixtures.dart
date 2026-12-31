@@ -31,6 +31,7 @@ final class FakePolicy implements RecordPolicy {
   final records = <OperationId, RecordHash>{};
   Completer<void>? hold;
   Completer<void>? holdSigner;
+  Duration? keyDelay;
   Object? fail;
   int? answerOnly;
   final asked = <DocumentId>[];
@@ -50,6 +51,7 @@ final class FakePolicy implements RecordPolicy {
   @override
   Future<EngramKey?> engramKey(EnsembleId engram, KeyId id) async {
     await _wait();
+    if (keyDelay case final delay?) await Future<void>.delayed(delay);
     return keys[id];
   }
 
