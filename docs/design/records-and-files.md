@@ -490,9 +490,37 @@ is an ordinary edit record, and this is about moving the bytes.
   reported; the app decides what to keep.
 - **A broken transfer picks up where it stopped:** the app says how many bytes
   it has, and the sender starts at the next piece.
+- **The app re-reads what it has, on a resumed transfer** (agreed on
+  2026-12-31). Before asking for the rest, it streams back the bytes it
+  already holds, and the package hashes them as they pass, never holding
+  them, so every file is checked the same way. The cost is reading the first
+  part once more from storage.
 - **Open: what a blind peer can check of a file.** It has neither the key nor
   the plain hash, so it can check neither a piece nor the whole, only the
   size. Blind peers aren't built yet.
+
+**Settled while building the sealing, on 2026-12-31:**
+
+- **Every peer cuts a file at the same places,** 65,500 bytes apart, and
+  numbers its pieces from the file's start: the number is in the nonce, so a
+  transfer picks up at a piece boundary from any sender, under its own new
+  salt.
+- **A sealer seals each piece once, in order,** keeping its own count, so
+  no two pieces share a nonce; sending a piece again takes a new sealer and
+  a new salt.
+- **An empty file is one empty piece,** marked last, as in `age`.
+- **Each use of the engram key gets a key of its own,** by HKDF-SHA256 with
+  a label: one names files, by HMAC-SHA256 of their SHA-256; one per file
+  seals its pieces, from the salt, and the file's name, so a piece of one
+  file never opens as another's. Record bodies keep the engram key.
+- **A piece's length is checked before it is opened:** the size comes first,
+  so the receiver knows each piece's exact length and which is last.
+- **Test vectors pin the name and sealed pieces of a one-piece and a
+  two-piece file,** worked out apart from this package, in Python.
+- **Open, for the transfer:** whether a request names the key by its ID,
+  so the sender knows which key names and seals the file; and whether a
+  receiver holding a part that isn't on a piece boundary starts again or
+  goes back to the last boundary.
 
 ### 8. Limits
 
@@ -503,11 +531,11 @@ is an ordinary edit record, and this is about moving the bytes.
 | Records being received, checked or saved, across all connections | 16 MiB in all, and one full-size record per peer | About 5 full-size records, however many connections; no member can take it all |
 | Records unanswered on a connection | 4 | Question 5 |
 | Time for the app to save a record | 30 s | Question 5 |
-| Note summaries in one message, comparing buckets | 64 | About 3 KB; the next batch waits for the answer |
-| Edit IDs in one offer | 64, one offer waiting at a time | About 3.5 KB |
+| Note summaries in one message, comparing buckets | 256 | About 12 KB; the next page waits for the answer |
+| Edit IDs in one offer | 64, one offer waiting at a time | About 3.8 KB, at 60 bytes an entry |
 | Files arriving at once | 4 across all connections, one per peer | Each holds one of the app's sinks open |
 | Pieces of a file granted ahead | 4 | Question 3 |
-| A file's piece | 65,516 bytes, less STREAM's tag | One sync message, less its type and number |
+| A file's piece | 65,500 bytes, 65,516 sealed | One sync message, less its type and number and STREAM's tag |
 | A record or file that stops arriving | Dropped after 10 s with no piece | So a stalled one frees its place |
 | A record that arrives too slowly | Dropped after 10 s + 1 s for each 16 KiB, about 3 minutes in full | A piece every 9 s would otherwise hold its place for minutes |
 
