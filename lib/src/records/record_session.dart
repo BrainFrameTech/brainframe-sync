@@ -181,6 +181,7 @@ final class RecordSession {
           onAppError: _onAppError,
           broken: _Broken.new,
           ended: done,
+          onOtherVersion: (seen) => _onOtherVersion?.call(seen),
         ),
       );
     }
@@ -878,7 +879,7 @@ final class RecordSession {
         _onPiece(message);
       case TransportType.answer:
         _onAnswer(message);
-      case >= TransportType.buckets && <= TransportType.caughtUp:
+      case >= TransportType.buckets && <= TransportType.offerThese:
         if (_catchUp case final catchUp?) {
           catchUp.handle(message);
         } else if (message[0] != TransportType.buckets) {

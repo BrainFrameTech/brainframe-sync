@@ -365,6 +365,55 @@ once its order and bounds are settled.
   on past the last, and every count is bounded, so it can cost time and
   bandwidth, never memory.
 
+**Settled while building it, on 2026-12-31:** walking back from the heads.
+This changes the wording of 2026-12-28, where each head was to be offered
+with its dependencies: the side missing edits now drives the walk.
+
+- **The puller walks, and checks what it has accepted itself.** After a
+  note's vector is answered, it sums up its own heads again; only if they
+  still differ from the other side's does it ask for the other side's heads.
+  Each it hasn't accepted, it asks what that edit builds on, and so on back,
+  until every edit named is one it has accepted. No message says "I hold
+  this": the puller asks its own app.
+- **It stops only at accepted edits,** not at every edit it holds. An edit
+  held pending is waiting on something earlier, which is what the walk is
+  looking for; stopping there would leave the gap for good, since the vector
+  doesn't count pending edits either.
+- **An edit accepted here under another hash is told to the app** as another
+  version, and not fetched, as for an offer. The walk is the only way to see
+  one the vector hides.
+- **Records still come oldest first.** The puller sorts what it found by
+  dependency itself, since it learned each edit's dependencies on the way,
+  then asks the other side to offer them in that order, 64 at a time. An
+  edit's clock isn't checked against its dependencies', so sorting by clock
+  wouldn't be safe.
+- **A walk holds at most 1,024 edits, and a note has at most 256 heads,** as
+  agreed. Past either, the note is fetched whole: an empty vector, so every
+  accepted edit is offered in dependency order, and those already held are
+  turned down at 60 bytes each. A gap always heals, and a peer inventing an
+  endless chain gets no further than 1,024.
+- **An answer about dependencies follows on,** as agreed: after the edits
+  asked about, it carries on down the dependencies they name, as far as one
+  message holds, about 800 edits of a straight run. A gap of 1,024 edits
+  takes about two round trips rather than 1,024. Each extra answer must be
+  of a dependency named earlier in the same message, and none twice. If
+  even the edits asked about don't all fit, since one with 128 dependencies
+  is 7 KiB, it answers as many as fit and the rest are asked again.
+- **The walk keeps only the edits it found missing,** at most 1,024, each
+  with those of its dependencies also missing, so it holds tens of KiB
+  rather than every dependency named.
+- **A side ahead stops at the heads,** since it has accepted them all.
+- **A side that refused a record walks back to it on every connection,** since
+  it never accepts it: each time costs the heads, a reply or two about
+  dependencies, and an offer of the record, refused again. The record itself
+  is sent each time, as the vector already does; that cost is bounded by the
+  engram's record cap, and remembering refusals is for later.
+- **Each note gets one walk a connection,** like its vector.
+- **The app is asked three things more:** a note's heads, what some edits
+  build on, and how to offer some edits. Each counts accepted records only,
+  and gets 10 seconds. Failing while answering, a side answers as if it held
+  nothing; failing while walking, it stops its own pull.
+
 ### 5. Acknowledging only what is saved
 
 A record is acknowledged only once the app confirms it is stored (CLAUDE.md).
