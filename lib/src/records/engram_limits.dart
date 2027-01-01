@@ -5,20 +5,28 @@
 /// An engram's size limits, fixed when it is made, the same on every member
 /// (records-and-files.md, decision 1).
 final class EngramLimits {
-  /// A [noteLimit] in bytes of UTF-8, at most [mostNoteLimit], and a
-  /// [fileCap] in bytes.
+  /// A [noteLimit] in bytes of UTF-8, from [leastNoteLimit] to
+  /// [mostNoteLimit], and a [fileCap] in bytes.
   EngramLimits({required this.noteLimit, required this.fileCap}) {
-    if (noteLimit < 1 || noteLimit > mostNoteLimit) {
+    if (noteLimit < leastNoteLimit || noteLimit > mostNoteLimit) {
       throw ArgumentError.value(
         noteLimit,
         'noteLimit',
-        'must be from 1 to $mostNoteLimit',
+        'must be from $leastNoteLimit to $mostNoteLimit',
       );
     }
     if (fileCap < 0) {
       throw ArgumentError.value(fileCap, 'fileCap', 'must not be negative');
     }
   }
+
+  /// The smallest note limit any engram may set: 64 bytes, for now (N131).
+  ///
+  /// A change has about 80 bytes of overhead however short it is, so under a
+  /// note limit of about 24 a full note can't be sealed. 64 is a margin above
+  /// that: a full note brought in as one insert takes about 1,380 of the
+  /// 1,536 bytes allowed.
+  static const leastNoteLimit = 64;
 
   /// The largest note limit any engram may set: 128 KiB, the size of a
   /// note's Markdown text in UTF-8, as BrainFrame stores it on disk.
