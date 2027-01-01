@@ -191,6 +191,19 @@ void main() {
     );
   });
 
+  test('paths that differ only in case are refused', () {
+    // On a filesystem that can't tell them apart they'd be one file.
+    refuses(manifestOf([file('Report'), file('report')]), 'only in case');
+    refuses(
+      manifestOf([
+        {'path': 'Docs', 'folder': true},
+        file('docs'),
+      ]),
+      'only in case',
+    );
+    refuses(manifestOf([file('A'), file('a/b')]), 'a file');
+  });
+
   test('a file over the cap, or with no size or hash, is refused', () {
     refuses(manifestOf([file('x', size: 1001)]), 'file cap');
     refuses(manifestOf([file('x', size: -1)]), 'file cap');
