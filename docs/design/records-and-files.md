@@ -702,6 +702,50 @@ is an ordinary edit record, and this is about moving the bytes.
   Linux, which sync at once and all connect within a minute; and a state file
   naming 31 others, where `peer` is refused.
 
+**Settled while building it, on 2027-01-01:** renaming a device.
+
+- **`name <name>` renames this device** on every device. It adds a line for
+  itself, under the new name, to its own devices note, and saves the name
+  in `--state`. A device's line in another's note was written by whoever let
+  it in, so only its own note can rename it: the last line it wrote for
+  itself there gives its name, and lines others wrote still teach its keys.
+  A name another known device has is refused, as when letting one in.
+
+**Settled while building it, on 2027-01-01:** sharing a directory.
+
+- **`directory <path>` shares a directory as it stands then:** its folders,
+  empty ones too, and its files, each with whether it was executable. Not
+  owners, other permission bits or times, and nothing changed afterwards.
+  Links, and anything neither folder nor file, are skipped and named, since
+  a link could point outside it.
+- **A manifest lists it,** as a file of its own, so a directory isn't held
+  to the note limit: each folder's and file's path within it, and each
+  file's size and SHA-256. The files note gets one `directory` line for the
+  manifest, and each device fetches the manifest, builds the folders, then
+  fetches each file by its hash and puts it in place. A file at several
+  paths is fetched once, and one held here already is copied, not fetched;
+  each copy is then marked executable or not as its own path was. A file
+  that can't be written counts as not kept, and the rest go on.
+- **A receiver checks the manifest before making anything,** in
+  `example/directory_manifest.dart`: at most 10,000 entries, a path at most
+  512 bytes and 32 folders deep, a name at most 255 bytes, as filesystems
+  take, no path absolute, empty, with `.` or `..`,
+  a backslash or a control character, none listed twice, no file where a
+  folder must be, and no file over the file cap. The manifest itself is at
+  most 8 MiB, checked before it is fetched. So no path can leave the folder
+  it is built in, under `--out`, and a name printed can't work the terminal.
+- **At most two directories are unpacked at once,** as each holds its
+  manifest's entries; the rest wait. Manifests are kept in `--out`, not in
+  memory, and served from there, so a device passes a directory on like a
+  file.
+- **A restarted device builds into the same folder,** found by a marker in
+  `--out` named by the manifest's hash, and skips each file already there
+  with the right hash.
+- **The tests** send a directory between two devices and compare the trees
+  entry by entry, restart the receiver to see it find the same folder, and
+  pass one through a middle device; the manifest's limits are tested on
+  their own, with hostile manifests.
+
 ## How we will know it works
 
 - A record or file over its cap is refused before anything is kept, and one

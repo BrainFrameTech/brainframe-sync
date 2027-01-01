@@ -22,11 +22,15 @@
 //   note <name> <text>   adds a line to a note, held only in memory
 //   fill <name>          fills a note to the note limit: one full-size record
 //   file <path>          shares a file; the others fetch it
+//   directory <path>     shares a directory as it stands now: its folders,
+//                        empty ones too, and its files, each marked
+//                        executable if it was; links are skipped
 //   show <name>          prints a note as this device has it
 //   list                 lists the notes this device holds
 //   peer                 prints an invite for a new device
 //   peer <reply>         lets in the device that printed the reply
 //   devices              lists the devices this one knows
+//   name <name>          renames this device, on every device
 //   call <host>:<port>   calls a device at that address too
 //   offline, online      leaves the network and comes back, notes kept
 //   quit                 stops; so does Ctrl+C
@@ -87,6 +91,8 @@ import 'package:crdt_lf/crdt_lf.dart'
     show CRDTDocument, CRDTFugueTextHandler, CRDTMapHandler;
 import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:cryptography/dart.dart';
+
+import 'directory_manifest.dart';
 
 const _usage =
     'Usage: sync.dart --out <folder> [--name <name>] [--state <file>] '
@@ -161,6 +167,8 @@ Future<void> main(List<String> arguments) async {
         await device.fill(rest);
       case 'file' when rest.isNotEmpty:
         await device.share(rest);
+      case 'directory' when rest.isNotEmpty:
+        await device.shareDirectory(rest);
       case 'show' when rest.isNotEmpty:
         device.show(rest);
       case 'list':
@@ -171,6 +179,10 @@ Future<void> main(List<String> arguments) async {
         await device.admit(rest);
       case 'devices':
         device.listDevices();
+      case 'name' when rest.isEmpty:
+        _say('This device is called ${state.name}.');
+      case 'name':
+        await device.rename(rest);
       case 'call' when rest.isNotEmpty:
         device.call(rest);
       case 'offline':
@@ -194,11 +206,13 @@ const _help = '''
   note <name> <text>   adds a line to a note
   fill <name>          fills a note to the note limit
   file <path>          shares a file
+  directory <path>     shares a directory, as it stands now
   show <name>          prints a note as this device has it
   list                 lists the notes this device holds
   peer                 prints an invite for a new device
   peer <reply>         lets in the device that printed the reply
   devices              lists the devices this one knows
+  name <name>          renames this device, on every device
   call <host>:<port>   calls a device at that address too
   offline, online      leaves the network and comes back
   quit                 stops''';
@@ -401,7 +415,9 @@ final class _State {
   final Uint8List connectionSeed;
   final Uint8List signingSeed;
   final PeerId writer;
-  final String name;
+
+  /// What the device goes by: "name" changes it.
+  String name;
   _Pairing? pairing;
 
   Future<void> save(String path) async {
@@ -720,16 +736,84 @@ String _lineOf(_Other device) =>
 /// An offer waiting to go on one session.
 typedef _Outgoing = ({_Note note, List<OfferEntry> entries, bool passingOn});
 
-/// A file listed in the files note.
+/// What a file to fetch is.
+enum _Kind {
+  /// Shared alone, with "file".
+  file,
+
+  /// The manifest of a directory shared with "directory".
+  manifest,
+
+  /// A file in such a directory.
+  member,
+}
+
+/// A file to fetch: listed in the files note, or in a directory's manifest.
 typedef _FileRef = ({
   Uint8List sha256,
   String hex,
   int size,
   PeerId sharer,
+
+  /// Its name, or a directory's file's path within it.
   String name,
+  _Kind kind,
+
+  /// The directory a member is in.
+  _Tree? tree,
 });
 
-final _fileLine = RegExp(r'^file ([0-9a-f]{64}) (\d{1,16}) (\S{1,64}) (\S+)$');
+/// What [file] is kept by in the queue: a directory's file by the directory
+/// too, as two may hold the same.
+String _keyOf(_FileRef file) =>
+    file.tree == null ? file.hex : '${file.tree!.hex}/${file.hex}';
+
+/// [file] as printed.
+String _shownAs(_FileRef file) => switch (file.kind) {
+  _Kind.file => file.name,
+  _Kind.manifest => 'manifest of directory ${file.name}',
+  _Kind.member => '${file.tree!.name}/${file.name}',
+};
+
+final _fileLine = RegExp(
+  r'^(file|directory) ([0-9a-f]{64}) (\d{1,16}) (\S{1,64}) (\S+)$',
+);
+
+/// A directory being fetched.
+final class _Tree {
+  _Tree(this.hex, this.name, this.root, this.from, this.sharer);
+
+  /// Its manifest's SHA-256.
+  final String hex;
+  final String name;
+  final Directory root;
+  final String from;
+  final PeerId sharer;
+  var files = 0;
+  var folders = 0;
+  var bytes = 0;
+
+  /// Where each file goes, by its SHA-256: one or more paths.
+  final places = <String, List<TreeEntry>>{};
+
+  /// The SHA-256 of each file still to fetch.
+  final pending = <String>{};
+  var filesDone = 0;
+  var bytesDone = 0;
+  var failed = 0;
+  var shown = 0;
+
+  /// Rounds in a row that found no device to send the next file, and the
+  /// timer for the next round.
+  var waits = 0;
+  Timer? retry;
+
+  bool get complete => filesDone + failed == files;
+}
+
+/// The most directories unpacked at once: each holds its manifest's
+/// entries, up to [mostEntries].
+const _mostTrees = 2;
 
 // --- The app ---
 
@@ -927,8 +1011,8 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     }
     unawaited(
       session.done.then((end) {
-        _sessions.remove(session);
-        _say('Disconnected from $name (${end.name}).');
+        final open = _sessions.remove(session);
+        _say('Disconnected from ${open?.name ?? name} (${end.name}).');
       }),
     );
     unawaited(_catchingUp(session, name));
@@ -1113,11 +1197,29 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         _say('${device.name} left out: $_mostDevices devices are known here.');
         continue;
       }
-      _learn(device);
-      learned.add(device.name);
+      // By the name it gave itself, if its own devices note says.
+      final named = _nameFromOwnNote(device.writer);
+      final learnt = named == null ? device : _renamed(device, named);
+      _learn(learnt);
+      learned.add(learnt.name);
       again = _missed.remove(device.writer) || again;
     }
-    if (learned.isEmpty) return;
+    // A device's own note names it: its last line for itself.
+    final owner = _ownerOf(note);
+    var renamed = false;
+    final known = owner == null ? null : _known[owner];
+    if (owner != null && known != null) {
+      final named = _nameFromOwnNote(owner);
+      if (named != null && named != known.name) {
+        _replace(_renamed(known, named));
+        renamed = true;
+        _say('${known.name} is now called $named.');
+      }
+    }
+    if (learned.isEmpty) {
+      if (renamed) await _saveState();
+      return;
+    }
     await _saveState();
     _say('Knows ${learned.join(', ')} now, from ${note.label}.');
     if (again && _sessions.isNotEmpty) {
@@ -1137,6 +1239,94 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       return;
     }
     _peer?.wantsToSend(_engram);
+  }
+
+  /// Renames this device to [name], here and, through its devices note, on
+  /// every other.
+  Future<void> rename(String name) async {
+    if (!_nameShape.hasMatch(name)) {
+      _say('A name is 1 to 16 letters, digits, - or _.');
+      return;
+    }
+    if (name == _state.name) {
+      _say('This device is called $name already.');
+      return;
+    }
+    if (_known.values.any((d) => d.name == name)) {
+      _say('Another device is called $name.');
+      return;
+    }
+    if (!_inStep) {
+      _say('Catching up first: try again once in step.');
+      return;
+    }
+    final ownNote = '$_devicesOf${_state.writer}';
+    final now = _notes[_idOf(ownNote)]?.text.value ?? '';
+    final line = _lineOf(_renamed(_me, name));
+    final size =
+        utf8.encode(now).length +
+        utf8.encode('${now.isEmpty ? '' : '\n'}$line').length;
+    if (size > _limits.noteLimit) {
+      _say(
+        'Its devices note can\'t hold another line under this engram\'s '
+        'note limit of ${_limits.noteLimit} bytes, so the others wouldn\'t '
+        'learn the name.',
+      );
+      return;
+    }
+    final was = _state.name;
+    _state.name = name;
+    await _saveState();
+    _say('This device is called $name now, not $was. Telling the others...');
+    await _edit(ownNote, (note) {
+      return (note.text.value.isEmpty ? line : '\n$line', 'renames it');
+    });
+  }
+
+  /// The writer whose devices note [note] is, or null if it isn't one.
+  PeerId? _ownerOf(_Note note) {
+    if (!note.label.startsWith(_devicesOf)) return null;
+    try {
+      return PeerId.parse(note.label.substring(_devicesOf.length));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The name [writer] last gave itself in its own devices note, if this
+  /// device holds that note and it says.
+  String? _nameFromOwnNote(PeerId writer) {
+    final note = _notes[_idOf('$_devicesOf$writer')];
+    if (note == null) return null;
+    String? name;
+    for (final line in LineSplitter.split(note.text.value)) {
+      if (_deviceFrom(line) case final device? when device.writer == writer) {
+        name = device.name;
+      }
+    }
+    return name;
+  }
+
+  _Other _renamed(_Other device, String name) => (
+    connection: device.connection,
+    signing: device.signing,
+    writer: device.writer,
+    name: name,
+  );
+
+  /// Puts [device] in place of the one known with its writer, under its new
+  /// name, in the state and the sessions too.
+  void _replace(_Other device) {
+    _known[device.writer] = device;
+    final devices = _pairing.devices;
+    final at = devices.indexWhere((d) => d.writer == device.writer);
+    if (at >= 0) devices[at] = device;
+    for (final session in [..._sessions.keys]) {
+      final open = _sessions[session]!;
+      if (open.connection.remote == device.connection) {
+        _sessions[session] = (connection: open.connection, name: device.name);
+      }
+    }
   }
 
   void listDevices() {
@@ -1598,6 +1788,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
 
   // --- Files this device shares ---
 
+  /// Each file this device serves, by its name on the wire.
   final _shared = <FileName, ({String path, int size})>{};
 
   @override
@@ -1611,6 +1802,12 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     FileName name,
     int offset,
   ) => File(_shared[name]!.path).openRead(offset);
+
+  Future<void> _serve(Uint8List sha256, String path, int size) async =>
+      _shared[await fileName(_key, sha256)] = (
+        path: File(path).absolute.path,
+        size: size,
+      );
 
   Future<void> share(String path) async {
     if (!_inStep) {
@@ -1631,17 +1828,87 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       return;
     }
     final sha256 = await _hashOf(file.openRead());
-    _shared[await fileName(_key, sha256)] = (
-      path: file.absolute.path,
-      size: size,
-    );
+    await _serve(sha256, file.path, size);
     final name = _safeName(file.uri.pathSegments.last, _hex(sha256));
     _say('Sharing $name, $size bytes: listing it in the files note.');
-    await _edit('files', (note) {
-      final line = 'file ${_hex(sha256)} $size ${_state.writer} $name';
-      return (note.text.value.isEmpty ? line : '\n$line', 'lists $name');
-    });
+    await _list('file', sha256, size, name);
   }
+
+  /// Shares the directory at [path] as it stands now: a manifest of its
+  /// folders and files, listed in the files note, then each file by its
+  /// hash.
+  Future<void> shareDirectory(String path) async {
+    if (!_inStep) {
+      _say('Catching up first: try again once in step.');
+      return;
+    }
+    final directory = Directory(withoutTrailingSlashes(path));
+    if (!await directory.exists()) {
+      _say('No directory at $path.');
+      return;
+    }
+    _say('Reading $path...');
+    final Walked walked;
+    try {
+      walked = await walkTree(directory, fileCap: _limits.fileCap);
+    } on FormatException catch (error) {
+      _say('Refused before its first byte: ${error.message}');
+      return;
+    } on FileSystemException catch (error) {
+      _say('Can\'t read $path: ${error.message}');
+      return;
+    }
+    final manifest = encodeManifest(walked.entries);
+    if (manifest.length > mostManifestBytes ||
+        manifest.length > _limits.fileCap) {
+      _say(
+        'Refused before its first byte: its manifest is ${manifest.length} '
+        'bytes, over the engram\'s file cap or the most a manifest may be.',
+      );
+      return;
+    }
+    for (final entry in walked.entries) {
+      if (entry.isFolder) continue;
+      await _serve(
+        entry.sha256!,
+        '${directory.path}/${entry.path}',
+        entry.size,
+      );
+    }
+    final sha256 = await _hashOf(Stream.value(manifest));
+    final out = Directory(_options.out);
+    await out.create(recursive: true);
+    final kept = File('${out.path}/.${_hex(sha256)}.manifest');
+    await kept.writeAsBytes(manifest);
+    await _serve(sha256, kept.path, manifest.length);
+
+    final segments = directory.absolute.uri.pathSegments.where(
+      (s) => s.isNotEmpty,
+    );
+    final name = _safeName(segments.lastOrNull ?? '', _hex(sha256));
+    final files = walked.entries.where((e) => !e.isFolder);
+    if (walked.skipped.isNotEmpty) {
+      _say(
+        'Skipped ${_count(walked.skipped.length, 'link')} or other things '
+        'neither folder nor file: ${walked.skipped.take(3).join(', ')}'
+        '${walked.skipped.length > 3 ? '...' : ''}',
+      );
+    }
+    _say(
+      'Sharing directory $name: ${_count(files.length, 'file')} in '
+      '${_count(walked.entries.length - files.length, 'folder')}, '
+      '${files.fold(0, (sum, e) => sum + e.size)} bytes, in a manifest of '
+      '${manifest.length} bytes: listing it in the files note.',
+    );
+    await _list('directory', sha256, manifest.length, name);
+  }
+
+  /// Adds a line for a [kind] shared to the files note.
+  Future<void> _list(String kind, Uint8List sha256, int size, String name) =>
+      _edit('files', (note) {
+        final line = '$kind ${_hex(sha256)} $size ${_state.writer} $name';
+        return (note.text.value.isEmpty ? line : '\n$line', 'lists $name');
+      });
 
   // --- Files this device fetches ---
 
@@ -1650,34 +1917,48 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   final _done = <String>{};
   var _fetching = false;
 
-  /// Queues each file the files note lists that the other device shared and
-  /// this one doesn't hold yet.
+  /// The directories being unpacked, by their manifest's SHA-256.
+  final _trees = <String, _Tree>{};
+
+  /// Queues each file and directory the files note lists that another
+  /// device shared and this one doesn't hold yet, and each file still to
+  /// fetch of the directories being unpacked.
   void _lookForFiles() {
     final note = _notes[_filesNote];
     if (note == null) return;
     for (final line in LineSplitter.split(note.text.value)) {
       final match = _fileLine.firstMatch(line);
       if (match == null) continue;
-      final hex = match[1]!;
+      final directory = match[1] == 'directory';
+      final hex = match[2]!;
       final PeerId sharer;
       try {
-        sharer = PeerId.parse(match[3]!);
+        sharer = PeerId.parse(match[4]!);
       } catch (_) {
         continue;
       }
       if (sharer == _state.writer ||
           _done.contains(hex) ||
-          _queued.contains(hex)) {
+          _queued.contains(hex) ||
+          _trees.containsKey(hex)) {
         continue;
       }
-      final size = int.parse(match[2]!);
-      final name = _safeName(match[4]!, hex);
-      if (size > _limits.fileCap) {
+      final size = int.parse(match[3]!);
+      final name = _safeName(match[5]!, hex);
+      if (size > _limits.fileCap || (directory && size > mostManifestBytes)) {
         _say(
-          'Refused before its first byte: $name is $size bytes, over the '
-          'engram\'s file cap of ${_limits.fileCap}.',
+          'Refused before its first byte: ${directory ? 'directory ' : ''}'
+          '$name is $size bytes, over the engram\'s file cap of '
+          '${_limits.fileCap}${directory ? ' or the most a manifest may be' : ''}.',
         );
         _done.add(hex);
+        continue;
+      }
+      // Those past the most unpacked at once wait for one to finish.
+      if (directory &&
+          _trees.length +
+                  _queue.where((f) => f.kind == _Kind.manifest).length >=
+              _mostTrees) {
         continue;
       }
       _queued.add(hex);
@@ -1687,9 +1968,31 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         size: size,
         sharer: sharer,
         name: name,
+        kind: directory ? _Kind.manifest : _Kind.file,
+        tree: null,
       ));
     }
+    for (final tree in [..._trees.values]) {
+      _queueTree(tree);
+    }
     unawaited(_fetchNext());
+  }
+
+  /// Queues each file of [tree] still to fetch and not queued.
+  void _queueTree(_Tree tree) {
+    for (final hex in tree.pending) {
+      final first = tree.places[hex]!.first;
+      final file = (
+        sha256: first.sha256!,
+        hex: hex,
+        size: first.size,
+        sharer: tree.sharer,
+        name: first.path,
+        kind: _Kind.member,
+        tree: tree,
+      );
+      if (_queued.add(_keyOf(file))) _queue.add(file);
+    }
   }
 
   /// Fetches the files queued, one at a time, from the first device
@@ -1720,30 +2023,67 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   /// Asks again every 5 seconds for 5 minutes, as a device passing it on may
   /// not have it yet, then when they next meet.
   void _notHeldAnywhere(_FileRef file) {
-    _queued.remove(file.hex);
-    final times = _asked[file.hex] = (_asked[file.hex] ?? 0) + 1;
+    final key = _keyOf(file);
+    _queued.remove(key);
+    if (file.tree case final tree?) return _treeWaits(tree);
+    final times = _asked[key] = (_asked[key] ?? 0) + 1;
     if (times == 1) {
       _say(
-        '${file.name}: no device connected could send it yet. Asking again '
-        'every 5 seconds for a while.',
+        '${_shownAs(file)}: no device connected could send it yet. Asking '
+        'again every 5 seconds for a while.',
       );
     }
     if (times < 60) {
       Timer(const Duration(seconds: 5), _lookForFiles);
     } else {
-      _asked.remove(file.hex);
-      _say('${file.name}: still not held. Asked again when they next meet.');
+      _asked.remove(key);
+      _say(
+        '${_shownAs(file)}: still not held. Asked again when they next meet.',
+      );
     }
+  }
+
+  /// Holds back the rest of [tree] when no device connected could send its
+  /// next file: a device passing the directory on fetches its files in the
+  /// same order, so the rest likely aren't held either. One round again in
+  /// 5 seconds, for 5 minutes, then when they next meet.
+  void _treeWaits(_Tree tree) {
+    _queue.removeWhere((f) {
+      if (f.tree != tree) return false;
+      _queued.remove(_keyOf(f));
+      return true;
+    });
+    if (++tree.waits == 1) {
+      _say(
+        'directory ${tree.name}: waiting for files no device connected '
+        'holds yet. Asking again every 5 seconds for a while.',
+      );
+    }
+    if (tree.waits >= 60) {
+      tree.waits = 0;
+      _say(
+        'directory ${tree.name}: still waiting. Asked again when they next '
+        'meet.',
+      );
+      return;
+    }
+    tree.retry ??= Timer(const Duration(seconds: 5), () {
+      tree.retry = null;
+      _lookForFiles();
+    });
   }
 
   /// Fetches [file] from [session]'s device. False if that device doesn't
   /// hold it, or the connection ended midway, so another may be asked.
   Future<bool> _fetch(_FileRef file, RecordSession session) async {
     final from = _sessions[session]?.name ?? 'a device';
+    final key = _keyOf(file);
+    final label = _shownAs(file);
     final out = Directory(_options.out);
     await out.create(recursive: true);
     final there = File('${out.path}/${file.name}');
-    if (await there.exists() &&
+    if (file.kind == _Kind.file &&
+        await there.exists() &&
         await there.length() == file.size &&
         _same(await _hashOf(there.openRead()), file.sha256)) {
       _say('${file.name} is here already.');
@@ -1753,9 +2093,10 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     // Named by its hash, never by a name the other device chose.
     final arrival = _Arrival(
       File('${out.path}/.${file.hex}.part'),
-      file.name,
+      label,
       file.size,
       from,
+      quiet: file.kind == _Kind.member,
     );
     final held = arrival.held;
     final FileResult result;
@@ -1766,44 +2107,56 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         size: file.size,
       ), arrival);
     } on StateError catch (error) {
-      _say('${file.name} waits: ${error.message}');
-      _queued.remove(file.hex);
+      _say('$label waits: ${error.message}');
+      _queued.remove(key);
       return true;
     } on SessionEnded {
-      _say('${file.name} waits: the connection to $from closed.');
-      _queued.remove(file.hex);
+      _say('$label waits: the connection to $from closed.');
+      _queued.remove(key);
       return true;
     } finally {
       await arrival.close();
     }
     if (result.outcome == FileOutcome.notHeld) return false;
-    _queued.remove(file.hex);
-    _asked.remove(file.hex);
+    _queued.remove(key);
+    _asked.remove(key);
     switch (result.outcome) {
       case FileOutcome.arrived:
-        final kept = await _unused(there);
-        await arrival.part.rename(kept.path);
-        await _keep(file, kept);
-        _say(
-          '← ${file.name}, from $from: arrived, SHA-256 checked, '
-          '${file.size} bytes${held > 0 ? ', $held of them held from before' : ''}, '
-          'in ${kept.path}.',
-        );
+        try {
+          switch (file.kind) {
+            case _Kind.file:
+              final kept = await _unused(there);
+              await arrival.part.rename(kept.path);
+              await _keep(file, kept);
+              _say(
+                '← ${file.name}, from $from: arrived, SHA-256 checked, '
+                '${file.size} bytes${held > 0 ? ', $held of them held from before' : ''}, '
+                'in ${kept.path}.',
+              );
+            case _Kind.manifest:
+              await _unpack(file, arrival.part, from);
+            case _Kind.member:
+              await _place(file, arrival.part);
+          }
+        } on FileSystemException catch (error) {
+          _say('$label: couldn\'t write it: ${error.message}.');
+          _giveUp(file);
+        }
       case FileOutcome.differs:
         await arrival.part.delete();
-        _done.add(file.hex);
         _say(
-          '← ${file.name}, from $from: arrived, but its SHA-256 isn\'t the '
-          'one listed. Not kept.',
+          '← $label, from $from: arrived, but its SHA-256 isn\'t the one '
+          'listed. Not kept.',
         );
+        _giveUp(file);
       case FileOutcome.notHeld:
         break;
       case FileOutcome.appFailed:
-        _done.add(file.hex);
-        _say('${file.name}: couldn\'t write it to ${_options.out}.');
+        _say('$label: couldn\'t write it to ${_options.out}.');
+        _giveUp(file);
       case FileOutcome.ended:
         _say(
-          '${file.name}: stopped with the connection to $from, at '
+          '$label: stopped with the connection to $from, at '
           '${result.kept} bytes. It picks up there from whichever device '
           'holds it.',
         );
@@ -1813,7 +2166,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
           FileOutcome.senderFailed ||
           FileOutcome.busy:
         _say(
-          '${file.name}, from $from: ${result.outcome.name}, at '
+          '$label, from $from: ${result.outcome.name}, at '
           '${result.kept} bytes. Trying again in 5 seconds.',
         );
         Timer(const Duration(seconds: 5), _lookForFiles);
@@ -1821,27 +2174,226 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     return true;
   }
 
+  /// Stops trying for [file]: a directory's file counts as failed.
+  void _giveUp(_FileRef file) {
+    if (file.tree case final tree?) {
+      tree.pending.remove(file.hex);
+      final places = tree.places[file.hex]!;
+      tree.failed += places.length;
+      _progress(tree, const []);
+    } else {
+      _done.add(file.hex);
+    }
+  }
+
   /// Keeps [file], now at [there], and shares it in turn, so devices that
   /// never meet its sharer can fetch it from here.
   Future<void> _keep(_FileRef file, File there) async {
     _done.add(file.hex);
     _queued.remove(file.hex);
-    _shared[await fileName(_key, file.sha256)] = (
-      path: there.absolute.path,
-      size: file.size,
+    await _serve(file.sha256, there.path, file.size);
+  }
+
+  /// Builds the directory whose manifest, [file], arrived at [part]: its
+  /// folders at once, then each file as it arrives, or from here if this
+  /// device holds it already.
+  Future<void> _unpack(_FileRef file, File part, String from) async {
+    _done.add(file.hex);
+    final out = Directory(_options.out);
+    final manifest = await part.rename('${out.path}/.${file.hex}.manifest');
+    final List<TreeEntry> entries;
+    try {
+      entries = decodeManifest(
+        await manifest.readAsBytes(),
+        fileCap: _limits.fileCap,
+      );
+    } on FormatException catch (error) {
+      await manifest.delete();
+      _say('← directory ${file.name}, from $from: refused, ${error.message}');
+      return;
+    }
+    // Shared in turn, like any file, for devices that never meet its sharer.
+    await _serve(file.sha256, manifest.path, file.size);
+
+    // The folder it went into before a restart, if any.
+    final marker = File('${out.path}/.${file.hex}.directory');
+    Directory? root;
+    if (await marker.exists()) {
+      final before = Directory(await marker.readAsString());
+      if (await before.exists()) root = before;
+    }
+    final again = root != null;
+    final tree = _Tree(
+      file.hex,
+      file.name,
+      root ?? await _unusedDirectory(Directory('${out.path}/${file.name}')),
+      from,
+      file.sharer,
     );
+    try {
+      await tree.root.create(recursive: true);
+      await marker.writeAsString(tree.root.path);
+      for (final entry in entries) {
+        final path = '${tree.root.path}/${entry.path}';
+        if (entry.isFolder) {
+          tree.folders++;
+          await Directory(path).create(recursive: true);
+        } else {
+          tree.files++;
+          tree.bytes += entry.size;
+          await File(path).parent.create(recursive: true);
+          tree.places.putIfAbsent(_hex(entry.sha256!), () => []).add(entry);
+        }
+      }
+    } on FileSystemException catch (error) {
+      _say(
+        '← directory ${file.name}, from $from: couldn\'t build it in '
+        '${tree.root.path}: ${error.message}, ${error.path}.',
+      );
+      return;
+    }
+    _say(
+      '${again ? 'Picking up' : 'Fetching'} directory ${file.name} from '
+      '$from: ${_count(tree.files, 'file')} in '
+      '${_count(tree.folders, 'folder')}, ${tree.bytes} bytes, into '
+      '${tree.root.path}...',
+    );
+    _trees[tree.hex] = tree;
+    for (final MapEntry(key: hex, value: places) in tree.places.entries) {
+      if (await _inPlace(tree, places)) {
+        final first = '${tree.root.path}/${places.first.path}';
+        await _serve(places.first.sha256!, first, places.first.size);
+        await _copyInto(tree, places, File(first));
+        continue;
+      }
+      final held = _shared[await fileName(_key, places.first.sha256!)];
+      if (held != null && await File(held.path).exists()) {
+        await _copyInto(tree, places, File(held.path));
+        continue;
+      }
+      tree.pending.add(hex);
+    }
+    if (tree.complete) {
+      _progress(tree, const []);
+      return;
+    }
+    _queueTree(tree);
+  }
+
+  /// Whether each of [places] holds its file already, as after a restart.
+  Future<bool> _inPlace(_Tree tree, List<TreeEntry> places) async {
+    for (final place in places) {
+      final there = File('${tree.root.path}/${place.path}');
+      if (!await there.exists() ||
+          await there.length() != place.size ||
+          !_same(await _hashOf(there.openRead()), place.sha256!)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Puts a directory's file, arrived at [part], at each of its places.
+  Future<void> _place(_FileRef file, File part) async {
+    final tree = file.tree!;
+    final places = tree.places[file.hex]!;
+    final first = File('${tree.root.path}/${places.first.path}');
+    final File moved;
+    try {
+      if (await first.exists()) await first.delete();
+      moved = await part.rename(first.path);
+    } on FileSystemException catch (error) {
+      _say(
+        '${tree.name}/${places.first.path}: couldn\'t write it: '
+        '${error.message}.',
+      );
+      _giveUp(file);
+      return;
+    }
+    await _serve(file.sha256, moved.path, file.size);
+    await _copyInto(tree, places, moved);
+  }
+
+  /// Puts [source] at each of [places] it isn't at already, executable or
+  /// not as it was. A place that can't be written counts as failed.
+  Future<void> _copyInto(
+    _Tree tree,
+    List<TreeEntry> places,
+    File source,
+  ) async {
+    final placed = <TreeEntry>[];
+    for (final place in places) {
+      final path = '${tree.root.path}/${place.path}';
+      try {
+        if (File(path).absolute.path != source.absolute.path) {
+          await source.copy(path);
+        }
+        // A copy takes its source's mode, so each is set as it was.
+        if (!Platform.isWindows) {
+          final executable = (await FileStat.stat(path)).mode & 0x49 != 0;
+          if (executable != place.executable) {
+            await Process.run('chmod', [place.executable ? '+x' : '-x', path]);
+          }
+        }
+        placed.add(place);
+      } on FileSystemException catch (error) {
+        _say(
+          '${tree.name}/${place.path}: couldn\'t write it: ${error.message}.',
+        );
+        tree.failed++;
+      }
+    }
+    tree.pending.remove(_hex(places.first.sha256!));
+    _progress(tree, placed);
+  }
+
+  /// Counts [places] more files of [tree] in, and says how far it is.
+  void _progress(_Tree tree, List<TreeEntry> places) {
+    // Reported already.
+    if (!_trees.containsKey(tree.hex)) return;
+    if (places.isNotEmpty) tree.waits = 0;
+    tree.filesDone += places.length;
+    for (final place in places) {
+      tree.bytesDone += place.size;
+    }
+    if (tree.complete) {
+      _trees.remove(tree.hex);
+      tree.retry?.cancel();
+      _say(
+        '← directory ${tree.name}, from ${tree.from}: arrived, '
+        '${_count(tree.files - tree.failed, 'file')} in '
+        '${_count(tree.folders, 'folder')}, each SHA-256 checked'
+        '${tree.failed > 0 ? ', and ${tree.failed} not kept' : ''}, in '
+        '${tree.root.path}.',
+      );
+      // One waiting may start now.
+      _lookForFiles();
+      return;
+    }
+    final quarter = tree.files == 0 ? 4 : tree.filesDone * 4 ~/ tree.files;
+    if (quarter > tree.shown && quarter < 4) {
+      tree.shown = quarter;
+      _say(
+        '  directory ${tree.name}: ${quarter * 25}%, '
+        '${tree.filesDone} of ${tree.files} files, ${tree.bytesDone} of '
+        '${tree.bytes} bytes.',
+      );
+    }
   }
 }
 
 /// Where a file being fetched goes: a part file named by its hash, kept
 /// across restarts so the fetch can pick up where it stopped.
 final class _Arrival implements FileTarget, FileSink {
-  _Arrival(this.part, this._name, this._size, this._from);
+  _Arrival(this.part, this._name, this._size, this._from, {this.quiet = false});
 
   final File part;
   final String _name;
   final int _size;
   final String _from;
+
+  /// Whether it prints nothing itself, as for a directory's file.
+  final bool quiet;
   RandomAccessFile? _file;
   var _written = 0;
   var _shown = 0;
@@ -1864,6 +2416,7 @@ final class _Arrival implements FileTarget, FileSink {
     _file = file;
     _written = keep;
     _shown = keep * 4 ~/ (_size == 0 ? 1 : _size);
+    if (quiet) return this;
     _say(
       keep > 0
           ? 'Picking up $_name from $_from at byte $keep of $_size: the '
@@ -1877,7 +2430,7 @@ final class _Arrival implements FileTarget, FileSink {
   Future<void> add(Uint8List bytes) async {
     await _file!.writeFrom(bytes);
     _written += bytes.length;
-    if (_size == 0) return;
+    if (_size == 0 || quiet) return;
     final quarter = _written * 4 ~/ _size;
     if (quarter > _shown && quarter < 4) {
       _shown = quarter;
@@ -1940,12 +2493,27 @@ String _safeName(String given, String fallback) =>
     ? given
     : fallback;
 
+/// [directory], or the first of name-1, name-2... not taken.
+Future<Directory> _unusedDirectory(Directory directory) async {
+  if (!await directory.exists() && !await File(directory.path).exists()) {
+    return directory;
+  }
+  for (var i = 1; ; i++) {
+    final next = Directory('${directory.path}-$i');
+    if (!await next.exists() && !await File(next.path).exists()) return next;
+  }
+}
+
 /// [file], or the first of name-1, name-2... not taken.
 Future<File> _unused(File file) async {
-  if (!await file.exists()) return file;
+  if (!await file.exists() && !await Directory(file.path).exists()) {
+    return file;
+  }
   for (var i = 1; ; i++) {
     final next = File('${file.path}-$i');
-    if (!await next.exists()) return next;
+    if (!await next.exists() && !await Directory(next.path).exists()) {
+      return next;
+    }
   }
 }
 

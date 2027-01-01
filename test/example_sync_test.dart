@@ -18,6 +18,8 @@ import 'package:brainframe_sync/brainframe_sync.dart' show DocumentId, bucketOf;
 import 'package:cryptography/dart.dart';
 import 'package:test/test.dart';
 
+import '../example/directory_manifest.dart';
+
 /// One running demo.
 final class Demo {
   Demo._(this.process) {
@@ -373,6 +375,28 @@ void main() {
     await c.waitFor(
       RegExp(r'^← passed\.bin, from b: arrived, SHA-256 checked'),
     );
+    final passed = Directory('${scratch.path}/passed-tree')..createSync();
+    File('${passed.path}/inner.txt').writeAsStringSync('through b');
+    Directory('${passed.path}/empty').createSync();
+    for (var i = 0; i < 300; i++) {
+      File('${passed.path}/many/$i.txt')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('file $i');
+    }
+    a.type('directory ${passed.path}');
+    await c.waitFor(
+      RegExp(
+        r'^← directory passed-tree, from b: arrived, 301 files in 2 folders',
+      ),
+    );
+    expect(
+      File('${scratch.path}/c-2/passed-tree/inner.txt').readAsStringSync(),
+      'through b',
+    );
+    expect(
+      Directory('${scratch.path}/c-2/passed-tree/empty').existsSync(),
+      isTrue,
+    );
 
     c.type('note shop eggs');
     await a.waitFor(RegExp(r'^← shop, by c: accepted'));
@@ -391,6 +415,16 @@ void main() {
       },
       {'  a', '  b: connected'},
     );
+
+    // c renames itself, and a, which never meets it, learns the name too.
+    c.type('name a');
+    await c.waitFor('Another device is called a.');
+    c.type('name sea');
+    await c.waitFor('This device is called sea now, not c.');
+    await b.waitFor('c is now called sea.');
+    await a.waitFor('c is now called sea.');
+    c.type('note shop bread');
+    await a.waitFor(RegExp(r'^← shop, by sea: accepted'));
 
     // A reply already let in, or this device's own, is refused.
     b.type('peer');
@@ -441,6 +475,82 @@ void main() {
       expect(await demo.showText('shop'), 'milk');
     }
   }, testOn: 'linux');
+
+  test('a directory arrives as it stands: its folders, empty ones too, its '
+      'files and which are executable, into the same folder after a '
+      'restart', () async {
+    final state = '${scratch.path}/tree-b.state';
+    final (a, b, port) = await pair(second: ['--state', state]);
+    final root = Directory('${scratch.path}/shared-tree')..createSync();
+    Directory('${root.path}/empty').createSync();
+    Directory('${root.path}/a/b').createSync(recursive: true);
+    File('${root.path}/a/b/deep.txt').writeAsStringSync('deep');
+    File('${root.path}/with space.txt').writeAsStringSync('spaced');
+    File('${root.path}/nothing').writeAsBytesSync([]);
+    File('${root.path}/same').writeAsStringSync('twice');
+    Directory('${root.path}/sub').createSync();
+    File('${root.path}/sub/same').writeAsStringSync('twice');
+    File(
+      '${root.path}/big.bin',
+    ).writeAsBytesSync(List.generate(300000, (i) => i * 31 & 0xff));
+    final run = File('${root.path}/run.sh')..writeAsStringSync('#!/bin/sh\n');
+    await Process.run('chmod', ['+x', run.path]);
+    // The same bytes, but not executable: fetched once, marked apart.
+    File('${root.path}/not-run.sh').writeAsStringSync('#!/bin/sh\n');
+    Link('${root.path}/link').createSync('${root.path}/a');
+
+    a.type('directory ${root.path}/');
+    await a.waitFor('Skipped 1 link');
+    await a.waitFor(
+      RegExp(r'^Sharing directory shared-tree: 8 files in 4 folders'),
+    );
+    await b.waitFor(RegExp(r'^Fetching directory shared-tree from a'));
+    await b.waitFor(
+      RegExp(
+        r'^← directory shared-tree, from a: arrived, 8 files in 4 folders',
+      ),
+    );
+
+    final sent = await walkTree(root, fileCap: 1 << 30);
+    final got = await walkTree(
+      Directory('${scratch.path}/b-1/shared-tree'),
+      fileCap: 1 << 30,
+    );
+    expect(got.skipped, isEmpty);
+    String describe(TreeEntry e) => e.isFolder
+        ? '${e.path}/'
+        : '${e.path} ${e.size} ${e.sha256} ${e.executable ? 'x' : '-'}';
+    expect(got.entries.map(describe), sent.entries.map(describe));
+
+    // Back from its state file, it finds the folder it built, and each file
+    // in it, rather than building another.
+    // A new name is kept in the state file too.
+    b.type('name bee');
+    await a.waitFor('b is now called bee.');
+    await b.stop();
+    running.remove(b);
+    final again = await Demo.start(program, [
+      '--out',
+      '${scratch.path}/b-1',
+      '--no-discovery',
+      '--call',
+      '127.0.0.1:$port',
+      '--state',
+      state,
+    ]);
+    running.add(again);
+    await again.waitFor('Back as bee, the same device');
+    await again.waitFor(RegExp(r'^Picking up directory shared-tree from a'));
+    await again.waitFor(
+      RegExp(
+        r'^← directory shared-tree, from a: arrived, 8 files in 4 folders',
+      ),
+    );
+    expect(
+      Directory('${scratch.path}/b-1/shared-tree-1').existsSync(),
+      isFalse,
+    );
+  });
 
   test('an engram holds at most 32 devices', () async {
     // A state file naming 31 other devices, made up.
