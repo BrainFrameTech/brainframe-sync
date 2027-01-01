@@ -217,19 +217,31 @@ const _help = '''
   offline, online      leaves the network and comes back
   quit                 stops''';
 
+/// [line] with every control character but a line break shown as `?`, as
+/// much of what is printed comes from other devices: a name or a note's text
+/// could otherwise work the terminal.
+String _printable(String line) => line.replaceAll(
+  // Controls, and the format characters that reorder or hide text.
+  RegExp(
+    '[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f'
+    '\u202a-\u202e\u2060-\u2069\ufeff]',
+  ),
+  '?',
+);
+
 /// Prints [line] after the time, to the millisecond.
 void _say(String line) {
   final now = DateTime.now();
   String two(int n) => '$n'.padLeft(2, '0');
   stdout.writeln(
     '${two(now.hour)}:${two(now.minute)}:${two(now.second)}.'
-    '${'${now.millisecond}'.padLeft(3, '0')} $line',
+    '${'${now.millisecond}'.padLeft(3, '0')} ${_printable(line)}',
   );
 }
 
 /// Prints [line] as it is, without the time: a code to copy, or a note's
 /// text.
-void _sayPlain(String line) => stdout.writeln(line);
+void _sayPlain(String line) => stdout.writeln(_printable(line));
 
 /// What the command line asked for.
 final class _Options {
@@ -815,6 +827,18 @@ final class _Tree {
 /// entries, up to [mostEntries].
 const _mostTrees = 2;
 
+/// The most bytes of records received that a device holds, all in memory:
+/// past it, a record is refused as not saved.
+const _mostHeldBytes = 256 * 1024 * 1024;
+
+/// The most notes a device holds, and changes held waiting on others.
+const _mostNotes = 4096;
+const _mostWaiting = 4096;
+
+/// The most files remembered as done or asked about: past it, the oldest
+/// are forgotten, and at worst asked for again.
+const _mostRemembered = 4096;
+
 // --- The app ---
 
 /// This device: its notes and files, in memory and in --out, and its part
@@ -827,8 +851,10 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     this._signing, {
     required this._inStep,
   }) {
+    _devicesNotes[_idOf('$_devicesOf${_state.writer}')] = _state.writer;
     for (final other in _pairing.devices) {
       _known[other.writer] = other;
+      _devicesNotes[_idOf('$_devicesOf${other.writer}')] = other.writer;
     }
     _checker = RecordChecker(policy: this, onAppError: _appFailed);
   }
@@ -859,6 +885,10 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
 
   /// The other devices this one knows, by the writer in their edits.
   final _known = <PeerId, _Other>{};
+
+  /// Each known device's devices note, this one's too, and whose it is. Found
+  /// by its ID, never its name, which any writer of the note could set.
+  final _devicesNotes = <DocumentId, PeerId>{};
 
   /// Writers whose records were turned away because this device didn't know
   /// them yet: once it does, it catches up again to take those records.
@@ -1002,7 +1032,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     for (final note in [
       ?_notes[own],
       for (final note in _notes.values)
-        if (note.id != own && note.label.startsWith(_devicesOf)) note,
+        if (note.id != own && _devicesNotes.containsKey(note.id)) note,
     ]) {
       _send(session, note, [
         for (final MapEntry(key: edit, value: held) in note.merged)
@@ -1172,6 +1202,11 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
 
   void _learn(_Other other) {
     _known[other.writer] = other;
+    final id = _idOf('$_devicesOf${other.writer}');
+    _devicesNotes[id] = other.writer;
+    if (_notes[id] case final held? when !_onlyBy(held, other.writer)) {
+      _keepOnlyOwner(held, other.writer);
+    }
     _pairing.devices.add(other);
   }
 
@@ -1182,7 +1217,10 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   /// Learns each device [note] lists that this one doesn't know, and
   /// catches up again if it turned away records any of them wrote.
   Future<void> _learnDevices(_Note note) async {
+    final owner = _devicesNotes[note.id];
+    if (owner == null || !_onlyBy(note, owner)) return;
     final learned = <String>[];
+    final learnedWriters = <PeerId>[];
     var again = false;
     for (final line in LineSplitter.split(note.text.value)) {
       final device = _deviceFrom(line);
@@ -1202,13 +1240,13 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       final learnt = named == null ? device : _renamed(device, named);
       _learn(learnt);
       learned.add(learnt.name);
+      learnedWriters.add(learnt.writer);
       again = _missed.remove(device.writer) || again;
     }
     // A device's own note names it: its last line for itself.
-    final owner = _ownerOf(note);
     var renamed = false;
-    final known = owner == null ? null : _known[owner];
-    if (owner != null && known != null) {
+    final known = _known[owner];
+    if (known != null) {
       final named = _nameFromOwnNote(owner);
       if (named != null && named != known.name) {
         _replace(_renamed(known, named));
@@ -1221,24 +1259,93 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       return;
     }
     await _saveState();
-    _say('Knows ${learned.join(', ')} now, from ${note.label}.');
-    if (again && _sessions.isNotEmpty) {
-      _say(
-        'Records from them were turned away before: catching up again with '
-        '${_sessions.values.map((s) => s.name).join(', ')}, which calls '
-        'again in about 30 seconds.',
-      );
-      // Once the record being saved is acknowledged; calling again then
-      // starts a new catch-up with each.
-      Timer.run(() {
-        for (final session in [..._sessions.values]) {
-          session.connection.close();
-        }
-        _peer?.wantsToSend(_engram);
+    _say(
+      'Knows ${learned.join(', ')} now, from ${_writerName(owner)}\'s '
+      'devices note.',
+    );
+    // Their own devices notes, if held already, tell more.
+    for (final writer in learnedWriters) {
+      if (_notes[_idOf('$_devicesOf$writer')] case final theirs?) {
+        await _learnDevices(theirs);
+      }
+    }
+    if (again) _catchUpAgain();
+    _peer?.wantsToSend(_engram);
+  }
+
+  /// Builds [note] again from [owner]'s edits alone, dropping the rest: a
+  /// member wrote into it before this device knew whose it was. An owner
+  /// never merges another's edit into its own devices note, so its edits
+  /// never build on one.
+  void _keepOnlyOwner(_Note note, PeerId owner) {
+    final clean = _Note(note.id, _state.writer);
+    final theirs = [
+      for (final change in note.doc.exportChanges())
+        if (change.id.peerId == owner) change,
+    ]..sort((a, b) => a.id.hlc.compareTo(b.id.hlc));
+    var dropped = 0;
+    for (final MapEntry(key: edit, value: held) in note.records.entries) {
+      if (edit.peerId == owner) {
+        clean.records[edit] = held;
+      } else {
+        dropped++;
+        _heldBytes -= held.bytes.length;
+      }
+    }
+    for (final change in note.waiting) {
+      if (change.id.peerId == owner) clean.waiting.add(change);
+    }
+    for (final held in clean.records.values) {
+      held.merged = false;
+    }
+    clean.waiting.insertAll(0, theirs);
+    clean.mergeWaiting();
+    _waiting += clean.waiting.length - note.waiting.length;
+    _notes[note.id] = clean;
+    _say(
+      '${_writerName(owner)}\'s devices note held '
+      '${_count(dropped, 'edit')} by others: dropped.',
+    );
+  }
+
+  /// Whether every record [note] holds was written by [writer].
+  bool _onlyBy(_Note note, PeerId writer) =>
+      note.records.keys.every((edit) => edit.peerId == writer);
+
+  DateTime? _caughtUpAgain;
+  Timer? _catchUpLater;
+
+  /// Closes every connection and calls again, so each catches up afresh and
+  /// brings the records turned away before their writers were known. At
+  /// most once a minute, as a member could otherwise make it happen at will.
+  void _catchUpAgain() {
+    if (_sessions.isEmpty || _catchUpLater != null) return;
+    final last = _caughtUpAgain;
+    final wait = last == null
+        ? Duration.zero
+        : const Duration(minutes: 1) - DateTime.now().difference(last);
+    if (wait > Duration.zero) {
+      _catchUpLater = Timer(wait, () {
+        _catchUpLater = null;
+        _catchUpAgain();
       });
       return;
     }
-    _peer?.wantsToSend(_engram);
+    _caughtUpAgain = DateTime.now();
+    _say(
+      'Records were turned away before their writers were known here: '
+      'catching up again with '
+      '${_sessions.values.map((s) => s.name).join(', ')}, which calls again '
+      'in about 30 seconds.',
+    );
+    // Once the record being saved is acknowledged; calling again then starts
+    // a new catch-up with each.
+    Timer.run(() {
+      for (final session in [..._sessions.values]) {
+        session.connection.close();
+      }
+      _peer?.wantsToSend(_engram);
+    });
   }
 
   /// Renames this device to [name], here and, through its devices note, on
@@ -1283,21 +1390,11 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     });
   }
 
-  /// The writer whose devices note [note] is, or null if it isn't one.
-  PeerId? _ownerOf(_Note note) {
-    if (!note.label.startsWith(_devicesOf)) return null;
-    try {
-      return PeerId.parse(note.label.substring(_devicesOf.length));
-    } catch (_) {
-      return null;
-    }
-  }
-
   /// The name [writer] last gave itself in its own devices note, if this
   /// device holds that note and it says.
   String? _nameFromOwnNote(PeerId writer) {
     final note = _notes[_idOf('$_devicesOf$writer')];
-    if (note == null) return null;
+    if (note == null || !_onlyBy(note, writer)) return null;
     String? name;
     for (final line in LineSplitter.split(note.text.value)) {
       if (_deviceFrom(line) case final device? when device.writer == writer) {
@@ -1627,6 +1724,29 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   /// Records kept but never merged: the last 64.
   final _aside = <({RecordCheck check, Uint8List record})>[];
 
+  /// Drops the change that has waited longest, in any note, and its record.
+  void _dropOldestWaiting() {
+    _Note? oldest;
+    for (final note in _notes.values) {
+      if (note.waiting.isEmpty) continue;
+      if (oldest == null ||
+          note.waiting.first.id.hlc.compareTo(oldest.waiting.first.id.hlc) <
+              0) {
+        oldest = note;
+      }
+    }
+    if (oldest == null) return;
+    final change = oldest.waiting.removeAt(0);
+    if (oldest.records.remove(change.id) case final held?) {
+      _heldBytes -= held.bytes.length;
+    }
+    _waiting--;
+  }
+
+  /// Bytes of records received and held, and changes held waiting on others.
+  var _heldBytes = 0;
+  var _waiting = 0;
+
   @override
   Future<void> save(
     EnsembleId engram,
@@ -1648,11 +1768,40 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       );
       return;
     }
+    final owner = _devicesNotes[header.document];
+    if (owner != null && header.edit.peerId != owner) {
+      // Only a device writes its devices note: another member's edit in it
+      // could rename it, or let in keys of its own choosing.
+      _aside.add((check: check, record: record));
+      if (_aside.length > 64) _aside.removeAt(0);
+      _say(
+        '← ${_writerName(owner)}\'s devices note, by '
+        '${_writerName(header.edit.peerId)}: $verdict, kept aside, not '
+        'merged: only ${_writerName(owner)} writes it.',
+      );
+      return;
+    }
+    if (_notes[header.document]?.records.containsKey(header.edit) ?? false) {
+      return;
+    }
+    // Everything is held in memory, so only so much.
+    if (_heldBytes + record.length > _mostHeldBytes) {
+      throw StateError(
+        'This device holds $_mostHeldBytes bytes of records already, the '
+        'most it holds.',
+      );
+    }
+    if (!_notes.containsKey(header.document) && _notes.length >= _mostNotes) {
+      throw StateError('This device holds $_mostNotes notes already.');
+    }
+    // Past the most held waiting, the oldest gives way, rather than refuse
+    // the very record they wait on. Catching up brings it again.
+    if (_waiting >= _mostWaiting) _dropOldestWaiting();
     final note = _notes[header.document] ??= _Note(
       header.document,
       _state.writer,
     );
-    if (note.records.containsKey(header.edit)) return;
+    _heldBytes += record.length;
     note.records[header.edit] = _Held(
       check.hash!,
       record,
@@ -1660,7 +1809,9 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       merged: false,
     );
     note.waiting.add(check.change!);
+    _waiting++;
     final merged = note.mergeWaiting();
+    _waiting -= merged.length;
     _say(
       '← ${note.label}, by ${_writerName(header.edit.peerId)}: $verdict, '
       '${_size(record.length)}'
@@ -1677,7 +1828,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
           length: note.records[edit]!.bytes.length,
         ),
     ]);
-    if (note.label.startsWith(_devicesOf)) await _learnDevices(note);
+    if (_devicesNotes.containsKey(note.id)) await _learnDevices(note);
     if (note.id == _filesNote) _lookForFiles();
   }
 
@@ -1859,6 +2010,13 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       return;
     }
     final manifest = encodeManifest(walked.entries);
+    try {
+      // Whatever the others would refuse, refused here first.
+      decodeManifest(manifest, fileCap: _limits.fileCap);
+    } on FormatException catch (error) {
+      _say('Refused before its first byte: ${error.message}');
+      return;
+    }
     if (manifest.length > mostManifestBytes ||
         manifest.length > _limits.fileCap) {
       _say(
@@ -1951,7 +2109,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
           '$name is $size bytes, over the engram\'s file cap of '
           '${_limits.fileCap}${directory ? ' or the most a manifest may be' : ''}.',
         );
-        _done.add(hex);
+        _doneWith(hex);
         continue;
       }
       // Those past the most unpacked at once wait for one to finish.
@@ -2017,6 +2175,24 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     unawaited(_fetchNext());
   }
 
+  /// Remembers [hex] as done with, forgetting the oldest past
+  /// [_mostRemembered].
+  void _doneWith(String hex) {
+    _done.remove(hex);
+    _done.add(hex);
+    if (_done.length > _mostRemembered) _done.remove(_done.first);
+  }
+
+  Timer? _retry;
+
+  /// Looks for files again in 5 seconds: one timer however many wait.
+  void _retrySoon() {
+    _retry ??= Timer(const Duration(seconds: 5), () {
+      _retry = null;
+      _lookForFiles();
+    });
+  }
+
   /// How many times each file held by no device connected was asked for.
   final _asked = <String, int>{};
 
@@ -2026,6 +2202,9 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     final key = _keyOf(file);
     _queued.remove(key);
     if (file.tree case final tree?) return _treeWaits(tree);
+    if (!_asked.containsKey(key) && _asked.length >= _mostRemembered) {
+      _asked.remove(_asked.keys.first);
+    }
     final times = _asked[key] = (_asked[key] ?? 0) + 1;
     if (times == 1) {
       _say(
@@ -2034,7 +2213,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       );
     }
     if (times < 60) {
-      Timer(const Duration(seconds: 5), _lookForFiles);
+      _retrySoon();
     } else {
       _asked.remove(key);
       _say(
@@ -2090,9 +2269,12 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       await _keep(file, there);
       return true;
     }
-    // Named by its hash, never by a name the other device chose.
+    // Named by its hash, never by a name the other device chose, and never
+    // through a link left there.
+    final partPath = '${out.path}/.${file.hex}.part';
+    if (await FileSystemEntity.isLink(partPath)) await Link(partPath).delete();
     final arrival = _Arrival(
-      File('${out.path}/.${file.hex}.part'),
+      File(partPath),
       label,
       file.size,
       from,
@@ -2169,7 +2351,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
           '$label, from $from: ${result.outcome.name}, at '
           '${result.kept} bytes. Trying again in 5 seconds.',
         );
-        Timer(const Duration(seconds: 5), _lookForFiles);
+        _retrySoon();
     }
     return true;
   }
@@ -2182,14 +2364,14 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       tree.failed += places.length;
       _progress(tree, const []);
     } else {
-      _done.add(file.hex);
+      _doneWith(file.hex);
     }
   }
 
   /// Keeps [file], now at [there], and shares it in turn, so devices that
   /// never meet its sharer can fetch it from here.
   Future<void> _keep(_FileRef file, File there) async {
-    _done.add(file.hex);
+    _doneWith(file.hex);
     _queued.remove(file.hex);
     await _serve(file.sha256, there.path, file.size);
   }
@@ -2198,7 +2380,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   /// folders at once, then each file as it arrives, or from here if this
   /// device holds it already.
   Future<void> _unpack(_FileRef file, File part, String from) async {
-    _done.add(file.hex);
+    _doneWith(file.hex);
     final out = Directory(_options.out);
     final manifest = await part.rename('${out.path}/.${file.hex}.manifest');
     final List<TreeEntry> entries;
@@ -2220,7 +2402,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     Directory? root;
     if (await marker.exists()) {
       final before = Directory(await marker.readAsString());
-      if (await before.exists()) root = before;
+      if (await before.exists() && await _within(out, before)) root = before;
     }
     final again = root != null;
     final tree = _Tree(
@@ -2282,15 +2464,19 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
 
   /// Whether each of [places] holds its file already, as after a restart.
   Future<bool> _inPlace(_Tree tree, List<TreeEntry> places) async {
-    for (final place in places) {
-      final there = File('${tree.root.path}/${place.path}');
-      if (!await there.exists() ||
-          await there.length() != place.size ||
-          !_same(await _hashOf(there.openRead()), place.sha256!)) {
-        return false;
+    try {
+      for (final place in places) {
+        final there = File('${tree.root.path}/${place.path}');
+        if (!await there.exists() ||
+            await there.length() != place.size ||
+            !_same(await _hashOf(there.openRead()), place.sha256!)) {
+          return false;
+        }
       }
+      return true;
+    } on FileSystemException {
+      return false;
     }
-    return true;
   }
 
   /// Puts a directory's file, arrived at [part], at each of its places.
@@ -2492,6 +2678,17 @@ String _safeName(String given, String fallback) =>
     RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$').hasMatch(given)
     ? given
     : fallback;
+
+/// Whether [inner], links followed, is inside [outer].
+Future<bool> _within(Directory outer, Directory inner) async {
+  try {
+    final from = await outer.resolveSymbolicLinks();
+    final to = await inner.resolveSymbolicLinks();
+    return to.startsWith('$from${Platform.pathSeparator}');
+  } on FileSystemException {
+    return false;
+  }
+}
 
 /// [directory], or the first of name-1, name-2... not taken.
 Future<Directory> _unusedDirectory(Directory directory) async {

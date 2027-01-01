@@ -643,6 +643,24 @@ void main() {
       ]);
     }, timeout: short);
 
+    test('a save that took too long keeps its bytes in the budget until it '
+        'ends', () async {
+      final (a, b) = pair(
+        limits: const RecordLimits(saveTime: Duration(milliseconds: 100)),
+      );
+      final one = await a.write(1);
+      final hold = b.store.holdSaves = Completer();
+      expect(await a.session.offer(document, [one]), [
+        const Refused(Refusal.notSaved),
+      ]);
+      // The app may still hold the record, so a peer can't send another
+      // in its place.
+      expect(b.budget.used, one.length);
+      hold.complete();
+      await pumpEventQueue();
+      expect(b.budget.used, 0);
+    }, timeout: short);
+
     test('a save that fails is refused, and reported', () async {
       final (a, b) = pair();
       final one = await a.write(1);

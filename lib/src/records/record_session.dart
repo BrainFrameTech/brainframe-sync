@@ -870,14 +870,41 @@ final class RecordSession {
 
   Future<void> _checkAndSave(_TheirOffer offer, int i, Uint8List record) async {
     final entry = offer.entries[i];
-    final RecordAnswer answer;
+    RecordAnswer answer = const Refused(Refusal.notSaved);
+    Future<void>? stillSaving;
     try {
-      answer = await _verdictOn(offer, entry, record);
+      (answer, stillSaving) = await _verdictOn(offer, entry, record);
     } finally {
       // Held until now, even if the session ended meanwhile.
-      _free(i);
+      if (stillSaving == null) {
+        _free(i);
+      } else {
+        _freeOnceSaved(i, stillSaving);
+      }
     }
     _answer(offer, i, answer);
+  }
+
+  /// Frees place [i] for the next record at once, but keeps its bytes in the
+  /// budget until [saving] ends: a save that timed out may still hold the
+  /// record, and a peer could otherwise send records faster than the app
+  /// lets them go.
+  void _freeOnceSaved(int i, Future<void> saving) {
+    final bytes = _reserved.remove(i);
+    final key = _claimed.remove(i);
+    _arrived.remove(i);
+    void release() {
+      if (bytes != null) _budget.release(_peer, bytes);
+      if (key != null) _budget.unclaim(key);
+    }
+
+    saving.then(
+      (_) => release(),
+      onError: (Object error, StackTrace stack) {
+        release();
+        _onAppError(error, stack);
+      },
+    );
   }
 
   void _answer(_TheirOffer offer, int i, RecordAnswer answer) {
@@ -894,7 +921,9 @@ final class RecordSession {
     }
   }
 
-  Future<RecordAnswer> _verdictOn(
+  /// The answer for [record], and the app's save if it took too long and
+  /// hasn't ended yet.
+  Future<(RecordAnswer, Future<void>?)> _verdictOn(
     _TheirOffer offer,
     OfferEntry entry,
     Uint8List record,
@@ -907,29 +936,36 @@ final class RecordSession {
         engramLimits: engramLimits,
       );
     } on RecordCheckUnanswered {
-      return const Refused(Refusal.unanswered);
+      return (const Refused(Refusal.unanswered), null);
     }
     if (check.verdict == Verdict.rejected) {
-      return Refused(Refusal.rejected, check.reason);
+      return (Refused(Refusal.rejected, check.reason), null);
     }
     final header = check.header!;
     if (header.edit != entry.edit ||
         header.document != offer.document ||
         check.hash != entry.hash) {
-      return const Refused(Refusal.notAsOffered);
+      return (const Refused(Refusal.notAsOffered), null);
     }
     if (check.verdict == Verdict.duplicate) {
-      return Stored(check.verdict, check.reason);
+      return (Stored(check.verdict, check.reason), null);
     }
+    final Future<void> saving;
     try {
-      await _store.save(engram, check, record).timeout(limits.saveTime);
-    } on TimeoutException {
-      return const Refused(Refusal.notSaved);
+      saving = _store.save(engram, check, record);
     } on Object catch (error, stack) {
       _onAppError(error, stack);
-      return const Refused(Refusal.notSaved);
+      return (const Refused(Refusal.notSaved), null);
     }
-    return Stored(check.verdict, check.reason);
+    try {
+      await saving.timeout(limits.saveTime);
+    } on TimeoutException {
+      return (const Refused(Refusal.notSaved), saving);
+    } on Object catch (error, stack) {
+      _onAppError(error, stack);
+      return (const Refused(Refusal.notSaved), null);
+    }
+    return (Stored(check.verdict, check.reason), null);
   }
 
   // --- Reading -----------------------------------------------------------

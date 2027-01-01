@@ -190,6 +190,8 @@ List<TreeEntry> decodeManifest(Uint8List bytes, {required int fileCap}) {
     );
   }
   final entries = <TreeEntry>[];
+  // In lower case, as some filesystems can't tell Report from report: two
+  // such paths would land on one file.
   final folders = <String>{};
   final files = <String>{};
   for (final item in list) {
@@ -201,11 +203,15 @@ List<TreeEntry> decodeManifest(Uint8List bytes, {required int fileCap}) {
     if (pathProblem(path) case final problem?) {
       throw FormatException('${_shown(path)}: $problem');
     }
-    if (folders.contains(path) || files.contains(path)) {
-      throw FormatException('${_shown(path)} is listed twice.');
+    final folded = path.toLowerCase();
+    if (folders.contains(folded) || files.contains(folded)) {
+      throw FormatException(
+        '${_shown(path)} is listed twice, or differs from another only in '
+        'case.',
+      );
     }
     if (item['folder'] == true) {
-      folders.add(path);
+      folders.add(folded);
       entries.add(TreeEntry.folder(path));
       continue;
     }
@@ -219,7 +225,7 @@ List<TreeEntry> decodeManifest(Uint8List bytes, {required int fileCap}) {
     if (sha256 is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256)) {
       throw FormatException('${_shown(path)} has no SHA-256.');
     }
-    files.add(path);
+    files.add(folded);
     entries.add(
       TreeEntry.file(
         path,
