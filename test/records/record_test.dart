@@ -159,9 +159,14 @@ void main() {
         () => EngramLimits(noteLimit: 128 * 1024 + 1, fileCap: 0),
         throwsArgumentError,
       );
+      expect(EngramLimits(noteLimit: 64, fileCap: 0).bodyCap, 64 * 24);
+      expect(
+        () => EngramLimits(noteLimit: 63, fileCap: 0),
+        throwsArgumentError,
+      );
       expect(() => EngramLimits(noteLimit: 0, fileCap: 0), throwsArgumentError);
       expect(
-        () => EngramLimits(noteLimit: 1, fileCap: -1),
+        () => EngramLimits(noteLimit: 64, fileCap: -1),
         throwsArgumentError,
       );
     });
