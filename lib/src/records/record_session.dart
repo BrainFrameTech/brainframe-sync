@@ -717,10 +717,11 @@ final class RecordSession {
   );
 
   Object _keyOf(_TheirOffer offer, int i) =>
-      (engram, offer.document, offer.entries[i].edit, offer.entries[i].hash);
+      (engram, offer.document, offer.entries[i].edit);
 
-  // Works out which entries to want: those the app doesn't hold and no other
-  // connection is bringing, named once, and small enough to take.
+  // Works out which entries to want: those the app doesn't hold, named once,
+  // and small enough to take. One another connection is bringing is waited
+  // for: it may never come, if that side offered a made-up record.
   Future<void> _choose(_TheirOffer offer) async {
     final seen = <OperationId>{};
     final candidates = <int>[
@@ -730,7 +731,71 @@ final class RecordSession {
               _budget.fits(offer.entries[i].length))
             i,
     ];
-    var wanted = <int>[];
+    var wanted = await _notHeld(offer, candidates);
+    if (isEnded) return;
+    var waited = false;
+    while (!await _claimAll(offer, wanted)) {
+      if (isEnded) return;
+      waited = true;
+    }
+    for (final i in wanted) {
+      _claimed[i] = _keyOf(offer, i);
+    }
+    if (waited) {
+      // What another connection brought meanwhile is held now.
+      final still = (await _notHeld(offer, wanted)).toSet();
+      if (isEnded) return;
+      for (final i in wanted) {
+        if (!still.contains(i)) _budget.unclaim(_claimed.remove(i)!);
+      }
+      wanted = [
+        for (final i in wanted)
+          if (still.contains(i)) i,
+      ];
+    }
+    final bits = Uint8List(9)..[0] = TransportType.want;
+    for (final i in wanted) {
+      bits[1 + (i >> 3)] |= 1 << (i & 7);
+    }
+    offer.wanted.addAll(wanted);
+    _queue(bits);
+    if (wanted.isEmpty) {
+      if (identical(_theirs, offer)) _theirs = null;
+    } else {
+      _grantMore();
+    }
+  }
+
+  /// Claims each of [wanted], and says whether it could. If another
+  /// connection is bringing any, claims none, and waits until something is
+  /// freed or the session ends: holding some while waiting for others, two
+  /// connections could each wait on the other.
+  Future<bool> _claimAll(_TheirOffer offer, List<int> wanted) async {
+    final taken = <int>[];
+    for (final i in wanted) {
+      if (!_budget.claim(_keyOf(offer, i))) {
+        for (final j in taken) {
+          _budget.unclaim(_keyOf(offer, j));
+        }
+        final freed = Completer<void>();
+        void retry() {
+          if (!freed.isCompleted) freed.complete();
+        }
+
+        _budget.whenFreed(retry);
+        await Future.any([freed.future, done]);
+        _budget.stopWaiting(retry);
+        return false;
+      }
+      taken.add(i);
+    }
+    return true;
+  }
+
+  /// Which of [candidates] the app doesn't hold. Tells of another version
+  /// held.
+  Future<List<int>> _notHeld(_TheirOffer offer, List<int> candidates) async {
+    final wanted = <int>[];
     if (candidates.isNotEmpty) {
       try {
         final held = await _checker.held(engram, offer.document, [
@@ -752,27 +817,10 @@ final class RecordSession {
         }
       } on RecordCheckUnanswered {
         // Nothing wanted this time; the next comparison offers them again.
+        return const [];
       }
     }
-    if (isEnded) return;
-    wanted = [
-      for (final i in wanted)
-        if (_budget.claim(_keyOf(offer, i))) i,
-    ];
-    for (final i in wanted) {
-      _claimed[i] = _keyOf(offer, i);
-    }
-    final bits = Uint8List(9)..[0] = TransportType.want;
-    for (final i in wanted) {
-      bits[1 + (i >> 3)] |= 1 << (i & 7);
-    }
-    offer.wanted.addAll(wanted);
-    _queue(bits);
-    if (wanted.isEmpty) {
-      if (identical(_theirs, offer)) _theirs = null;
-    } else {
-      _grantMore();
-    }
+    return wanted;
   }
 
   void _tellOtherVersion(OtherVersion seen) {
@@ -884,8 +932,9 @@ final class RecordSession {
             // Never meant to happen: checking and saving catch what they know
             // of. Anything else ends the session, rather than leave every record
             // after it unchecked.
-            _onAppError(error, stack);
+            // Ended first, in case the app's handler throws too.
             _end(SessionEnd.appFailed);
+            _onAppError(error, stack);
           },
         );
   }
@@ -950,8 +999,11 @@ final class RecordSession {
     OfferEntry entry,
     Uint8List record,
   ) async {
-    // From a peer no longer a member, even if granted before.
-    if (!_mayExchange()) return (const Refused(Refusal.notSaved), null);
+    // From a peer no longer a member, even if granted before, or arrived
+    // before the session ended: the app may think it gone.
+    if (isEnded || !_mayExchange()) {
+      return (const Refused(Refusal.notSaved), null);
+    }
     final RecordCheck check;
     try {
       check = await _checker.check(

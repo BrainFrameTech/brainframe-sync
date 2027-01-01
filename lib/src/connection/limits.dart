@@ -14,6 +14,7 @@ final class ConnectionLimits {
     this.unprovedCalls = defaultUnprovedCalls,
     this.unprovedFromOneAddress = defaultUnprovedFromOneAddress,
     this.handshakeTime = defaultHandshakeTime,
+    this.callerTime = defaultCallerTime,
     this.failedCalls = defaultFailedCalls,
     this.failureWindow = defaultFailureWindow,
     this.addressesRemembered = defaultAddressesRemembered,
@@ -45,6 +46,9 @@ final class ConnectionLimits {
 
   /// The default for [handshakeTime], also the default deadline for a call.
   static const defaultHandshakeTime = Duration(seconds: 10);
+
+  /// The default for [callerTime].
+  static const defaultCallerTime = Duration(seconds: 3);
 
   /// The default for [failedCalls].
   static const defaultFailedCalls = 30;
@@ -118,6 +122,12 @@ final class ConnectionLimits {
 
   /// How long a caller has to prove itself, from when it gets a place.
   final Duration handshakeTime;
+
+  /// How long an answering device waits for each of a caller's handshake
+  /// messages, its knock and then its confirmation. A caller sends each as
+  /// soon as it can, so one that says nothing holds a place only this long,
+  /// not the whole [handshakeTime].
+  final Duration callerTime;
 
   /// Failed calls from one address in a [failureWindow], after which its
   /// calls are refused unread until the window ends.

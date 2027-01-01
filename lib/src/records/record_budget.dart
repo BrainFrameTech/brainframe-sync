@@ -86,6 +86,10 @@ final class RecordBudget {
     } else {
       _byPeer[peer] = held - bytes;
     }
+    _wake();
+  }
+
+  void _wake() {
     final waiting = [..._waiting];
     _waiting.clear();
     for (final retry in waiting) {
@@ -100,8 +104,11 @@ final class RecordBudget {
   /// on its way from another device isn't wanted again.
   bool claim(Object record) => _arriving.add(record);
 
-  /// Frees [record], once it is answered or its connection closes.
-  void unclaim(Object record) => _arriving.remove(record);
+  /// Frees [record], once it is answered or its connection closes, and lets
+  /// those waiting try again.
+  void unclaim(Object record) {
+    if (_arriving.remove(record)) _wake();
+  }
 
   /// How many records are claimed.
   int get claimed => _arriving.length;

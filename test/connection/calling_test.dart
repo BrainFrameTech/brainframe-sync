@@ -193,6 +193,8 @@ void main() {
         ));
         a.discover(b);
         async.elapse(const Duration(milliseconds: 50));
+        // Onto a network without B.
+        a.lose(b);
         a.manager.networkChanged();
         async.elapse(const Duration(seconds: 20));
         expect(a.manager.misses, 0);
@@ -930,6 +932,7 @@ void main() {
       startAll([a, b]);
       a.discover(b);
       async.elapse(const Duration(milliseconds: 500));
+      a.lose(b);
       a.manager.networkChanged();
       async.elapse(const Duration(seconds: 20));
       expect(a.lines.single.destroyed, isTrue);
@@ -951,6 +954,7 @@ void main() {
       a.discover(b);
       async.elapse(const Duration(milliseconds: 100));
       expect(a.manager.beingChecked, 1);
+      a.lose(b);
       a.manager.networkChanged();
       a.policy.releaseHeld();
       async.flushMicrotasks();
@@ -1212,6 +1216,52 @@ void main() {
     });
   });
 
+  test('a change of membership keeps more than 16 connections', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final others = [for (var i = 2; i < 22; i++) device('10.0.0.$i')];
+      for (final other in others) {
+        befriend(a, other);
+      }
+      startAll([a, ...others]);
+      for (final other in others) {
+        a.discover(other);
+      }
+      // Under load, a call now and then runs out of time and is made again.
+      for (var i = 0; i < 60 && a.manager.places < 20; i++) {
+        async.elapse(const Duration(minutes: 1));
+      }
+      expect(a.manager.places, 20);
+      // Asked 16 at a time, not the rest closed.
+      a.manager.membershipChanged(ensembles[0]);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 20);
+    });
+  });
+
+  test('after a change of network, devices found are called again', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      startAll([a, b]);
+      a.discover(b);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 1);
+      // Both woke from sleep, say: each end's connection is gone.
+      for (final line in a.lines) {
+        line.destroy();
+      }
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 0);
+      a.manager.networkChanged();
+      b.manager.networkChanged();
+      // Discovery, seeing the same devices, reports nothing new.
+      async.elapse(const Duration(seconds: 5));
+      expect(a.manager.places, 1);
+    });
+  });
+
   test('a call under way when the network changes is dropped', () {
     fakeAsync((async) {
       final a = device('10.0.0.1');
@@ -1220,6 +1270,7 @@ void main() {
       startAll([a, b], latency: const Duration(milliseconds: 100));
       a.discover(b);
       async.elapse(const Duration(milliseconds: 150));
+      a.lose(b);
       a.manager.networkChanged();
       async.elapse(const Duration(seconds: 20));
       expect(a.manager.places, 0);

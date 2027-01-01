@@ -142,8 +142,9 @@ void main() {
     });
   });
 
-  test('a caller has 10 seconds from taking a place, whatever it does', () {
+  test('a caller has 3 seconds for each of its messages', () {
     fakeAsync((async) {
+      expect(limits.callerTime, const Duration(seconds: 3));
       final (silent, _) = arrive('10.0.0.1');
       final (knocking, _) = arrive('10.0.0.2');
       // A real knock, answered, but the proof never follows.
@@ -155,7 +156,7 @@ void main() {
       async.flushMicrotasks();
       expect(knocking.added, hasLength(1));
 
-      async.elapse(limits.handshakeTime - const Duration(milliseconds: 1));
+      async.elapse(limits.callerTime - const Duration(milliseconds: 1));
       expect(silent.destroyed, isFalse);
       expect(knocking.destroyed, isFalse);
       async.elapse(const Duration(milliseconds: 1));
@@ -163,6 +164,31 @@ void main() {
       expect(knocking.destroyed, isTrue);
       expect(doorkeeper().unproved, 0);
       expect(answered, isEmpty);
+    });
+  });
+
+  test('an address holding its places in silence is soon refused', () {
+    fakeAsync((async) {
+      // Each silent call fails after 3 seconds, so its 4 places make 30
+      // failures within 24 seconds, not the 24 a minute of 10 seconds each.
+      var refusedAt = -1;
+      var live = <FakeLine>[];
+      for (var second = 0; second < 60 && refusedAt < 0; second++) {
+        // A new call whenever one of its places is free.
+        live = [
+          for (final line in live)
+            if (!line.destroyed) line,
+        ];
+        while (refusedAt < 0 && live.length < limits.unprovedFromOneAddress) {
+          final (line, _) = arrive('10.0.0.1');
+          if (line.destroyed) refusedAt = second;
+          live.add(line);
+        }
+        async.elapse(const Duration(seconds: 1));
+      }
+      expect(refusedAt, inInclusiveRange(0, 24));
+      final (other, _) = arrive('10.0.0.2');
+      expect(other.destroyed, isFalse);
     });
   });
 
@@ -184,25 +210,6 @@ void main() {
       async.elapse(limits.failureWindow);
       final (again, _) = arrive('10.0.0.1');
       expect(again.destroyed, isFalse);
-    });
-  });
-
-  test('a call that runs out of time counts as 5 failures', () {
-    fakeAsync((async) {
-      expect(Doorkeeper.timedOutCounts, 5);
-      // Four places held silent, twice: 40 failures, not 8.
-      for (var round = 0; round < 2; round++) {
-        final lines = [
-          for (var i = 0; i < limits.unprovedFromOneAddress; i++)
-            arrive('10.0.0.1').$1,
-        ];
-        async.elapse(limits.handshakeTime);
-        expect(lines.every((line) => line.destroyed), isTrue);
-      }
-      final (refused, _) = arrive('10.0.0.1');
-      expect(refused.listened, isFalse);
-      final (other, _) = arrive('10.0.0.2');
-      expect(other.destroyed, isFalse);
     });
   });
 
@@ -312,6 +319,8 @@ void main() {
       doorkeeper().close();
       expect(waiting.every((line) => line.destroyed), isTrue);
       expect(doorkeeper().unproved, 0);
+      // Each call's wait for its caller stops as the call is given up.
+      async.flushMicrotasks();
       expect(async.pendingTimers, isEmpty);
       final (late, _) = arrive('10.0.0.5');
       expect(late.destroyed, isTrue);

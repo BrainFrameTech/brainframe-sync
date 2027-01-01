@@ -86,10 +86,7 @@ final class Doorkeeper implements CallAnswerer {
     final attempt = _Attempt(line);
     _unproved.add(attempt);
     _fromAddress[address] = (_fromAddress[address] ?? 0) + 1;
-    attempt.deadline = Timer(
-      limits.handshakeTime,
-      () => _fail(attempt, counts: timedOutCounts),
-    );
+    attempt.deadline = Timer(limits.handshakeTime, () => _fail(attempt));
     unawaited(_answer(attempt));
   }
 
@@ -116,6 +113,7 @@ final class Doorkeeper implements CallAnswerer {
         policy: _policy,
         compute: <R extends Object>(work) => _turns.run(work, attempt.ended),
         givenUp: attempt.ended,
+        callerTime: limits.callerTime,
         connected: _connected,
       );
     } catch (error, stack) {
@@ -137,17 +135,11 @@ final class Doorkeeper implements CallAnswerer {
     ));
   }
 
-  /// How many failures a call that runs out of time counts as. An honest
-  /// call that fails ends at once; one that holds its place until the clock
-  /// runs out is what keeps others from their places, and an address holding
-  /// all of its own gets refused in its second round of them.
-  static const timedOutCounts = 5;
-
-  void _fail(_Attempt attempt, {int counts = 1}) {
+  void _fail(_Attempt attempt) {
     if (!_unproved.contains(attempt)) return;
     _end(attempt);
     attempt.line.destroy();
-    if (!_closed) _failures.add(attempt.line.address, counts);
+    if (!_closed) _failures.add(attempt.line.address);
   }
 
   /// Frees the attempt's place, whether it was proved or not.
@@ -230,10 +222,10 @@ final class _FailureCounts {
   bool refuses(InternetAddress address) =>
       (_counts[address]?.count ?? 0) >= _limits.failedCalls;
 
-  void add(InternetAddress address, int counts) {
+  void add(InternetAddress address) {
     final known = _counts[address];
     if (known != null) {
-      _counts[address] = (count: known.count + counts, window: known.window);
+      _counts[address] = (count: known.count + 1, window: known.window);
       return;
     }
     if (_counts.length >= _limits.addressesRemembered) {
@@ -241,7 +233,7 @@ final class _FailureCounts {
       _counts.remove(oldest)!.window.cancel();
     }
     _counts[address] = (
-      count: counts,
+      count: 1,
       window: Timer(_limits.failureWindow, () => _counts.remove(address)),
     );
   }

@@ -250,6 +250,17 @@ final class Device {
     ),
   );
 
+  /// Discovery reports [other] gone.
+  void lose(Device other) => manager.discovered(
+    CandidateLost(
+      Candidate(
+        name: other.name,
+        address: InternetAddress(other.address),
+        port: other.port,
+      ),
+    ),
+  );
+
   /// Calls [other] for the [ensembles], or every one both are in.
   Future<CallOutcome> call(Device other, [Iterable<EnsembleId>? ensembles]) =>
       manager.call(

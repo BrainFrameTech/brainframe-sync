@@ -876,8 +876,8 @@ void main() {
         final y = Device(channel: c2);
         final b1 = Device(channel: d1, budget: budget, peer: 'x');
         final b2 = Device(channel: d2, budget: budget, peer: 'y');
-        // Both apps see what the other saved, as one device's would.
-        b2.policy.records.addAll(b1.policy.records);
+        // One app behind both connections.
+        b2.policy.records = b1.policy.records;
         final fromX = await x.write(1);
         y.store.records[(document, fromX.edit)] =
             x.store.records[(document, fromX.edit)]!;
@@ -886,12 +886,16 @@ void main() {
         while (b1.store.saveCalls == 0) {
           await pumpEventQueue();
         }
-        expect(await y.session.offer(document, [fromX]), [const NotWanted()]);
+        // Waits while x's is on its way, then holds it.
+        final second = y.session.offer(document, [fromX]);
+        await pumpEventQueue(times: 50);
         expect(b2.store.saveCalls, 0);
         hold.complete();
         expect(await first, [
           const Stored(Verdict.accepted, VerdictReason.checksOut),
         ]);
+        expect(await second, [const NotWanted()]);
+        expect(b2.store.saveCalls, 0);
         expect(budget.claimed, 0);
       },
       timeout: short,
@@ -903,7 +907,12 @@ void main() {
         final budget = RecordBudget();
         final (raw, theirs) = MemoryChannel.pair();
         final (c2, d2) = MemoryChannel.pair();
-        final hostile = Device(channel: theirs, budget: budget, peer: 'h');
+        final hostile = Device(
+          channel: theirs,
+          budget: budget,
+          peer: 'h',
+          limits: const RecordLimits(stallTime: Duration(milliseconds: 200)),
+        );
         final y = Device(channel: c2);
         final b2 = Device(channel: d2, budget: budget, peer: 'y');
         final real = await y.write(1);
@@ -913,6 +922,7 @@ void main() {
         while (budget.claimed == 0) {
           await pumpEventQueue();
         }
+        // Waits for the made-up one to stall, rather than turned away.
         expect(await y.session.offer(document, [real]), [
           const Stored(Verdict.accepted, VerdictReason.checksOut),
         ]);
@@ -921,6 +931,38 @@ void main() {
       },
       timeout: short,
     );
+
+    test('two versions of one edit, from two devices at once, are checked one '
+        'after the other', () async {
+      final budget = RecordBudget();
+      final (c1, d1) = MemoryChannel.pair();
+      final (c2, d2) = MemoryChannel.pair();
+      final x = Device(channel: c1);
+      final y = Device(channel: c2);
+      final b1 = Device(channel: d1, budget: budget, peer: 'x');
+      final b2 = Device(channel: d2, budget: budget, peer: 'y');
+      // One app behind both connections.
+      b2.policy.records = b1.policy.records;
+      final v1 = await x.write(1, payload: 8);
+      final v2 = await y.write(1, payload: 9);
+      expect(v1.edit, v2.edit);
+      final hold = b1.store.holdSaves = Completer();
+      final first = x.session.offer(document, [v1]);
+      while (b1.store.saveCalls == 0) {
+        await pumpEventQueue();
+      }
+      final second = y.session.offer(document, [v2]);
+      await pumpEventQueue(times: 50);
+      expect(b2.store.saveCalls, 0);
+      hold.complete();
+      expect(await first, [
+        const Stored(Verdict.accepted, VerdictReason.checksOut),
+      ]);
+      // Once the first is saved, the second is another version of it.
+      expect(await second, [const NotWanted()]);
+      expect(b2.store.saveCalls, 0);
+      expect(b2.others.single.held, v1.hash);
+    }, timeout: short);
 
     test('another version of an edit held is not fetched, but told', () async {
       final (a, b) = pair();
