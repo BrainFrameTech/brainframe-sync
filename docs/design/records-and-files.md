@@ -655,6 +655,53 @@ is an ordinary edit record, and this is about moving the bytes.
   merging, both caps refused at the sender, and a file stopped by Ctrl+C
   picking up after a restart with `--state`.
 
+**Settled while building it, on 2027-01-01:** many devices, and timestamps.
+
+- **`peer` brings in a device,** on any device already in the engram: it
+  prints an invite, the new device pastes it and prints a reply, and
+  `peer <reply>` lets it in. The first device makes the engram with Enter and
+  prints nothing to paste until `peer`. At most 32 devices, the connections
+  one device keeps at once.
+- **Each device lists the devices it knows in a note of its own,** "devices
+  of" its writer, which only it writes. The others learn every device from
+  it. One shared note doesn't work: a newcomer turns away records by writers
+  it doesn't know yet, and a shared note's later records wait forever on
+  those turned away. Each line is about 190 bytes, so under a small note
+  limit no more devices can join, and at 64 bytes only two can be in the
+  engram, knowing each other from their codes.
+- **The devices notes go first on every connection,** a device's own before
+  the others it holds, so a device that doesn't know every writer yet usually
+  learns them before catching up brings it their records. That is a race,
+  usually won, not an order the package keeps. If records were turned away
+  anyway, the device closes its connections once it learns their writers and
+  calls again. That takes about 30 seconds, the least wait between rounds of
+  calls to one address. It was checked by hand, before the devices notes went
+  first; the tests can't bring it about now.
+- **Many devices on one machine should be called at their own loopback
+  addresses,** 127.0.0.2 and on, which Linux answers. Rounds of calls to one
+  address wait 30 seconds between them whatever the port (connection.md), so
+  at 127.0.0.1 alone each device gains about one connection every 30
+  seconds. At their own addresses, a new device connects to the one that let
+  it in at once, and to the rest within about 30 seconds, as its first round
+  to each ran before it knew who was there.
+- **A device passes on every record it merges** to the others it is
+  connected to, and fetches a file from any of them that holds it, then
+  shares it in turn. So devices that never meet still sync through one that
+  meets both. Offers go one at a time on each connection, as a session lets
+  8 wait at most.
+- **`--call` may be given up to 16 times,** and `call <host>:<port>` adds
+  one, for many devices on one machine without discovery.
+- **Each line starts with the time,** to the millisecond, but a code to copy
+  and a note's text. How long something took to cross reads, roughly, from
+  the two devices' lines. Lines name the device they concern.
+- **The state file is version 1,** holding the devices known and this
+  device's name.
+- **The test adds three devices in a line,** a to b to c, where c joins
+  through b, learns a from b's devices note, and gets a's edits and file
+  through b, while a gets c's; four devices that all call each other, on
+  Linux, which sync at once and all connect within a minute; and a state file
+  naming 31 others, where `peer` is refused.
+
 ## How we will know it works
 
 - A record or file over its cap is refused before anything is kept, and one

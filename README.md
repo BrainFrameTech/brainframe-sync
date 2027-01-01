@@ -93,18 +93,22 @@ dart run example/connect.dart --port 7400 --no-discovery
 dart run example/connect.dart --call 192.0.2.7:7400 --no-discovery
 ```
 
-This one syncs made-up notes and files between two devices, each with its own
-folder for the files it receives:
+This one syncs made-up notes and files between devices, up to 32, each with
+its own folder for the files it receives and a name to tell it by:
 
 ```bash
-dart run example/sync.dart --out received
+dart run example/sync.dart --out received-a --name a
 ```
 
-Press Enter on one to make an engram, and paste the code it prints into the
-other. Then `note shop milk` on one shows up in `show shop` on the other,
-`file <path>` sends a file, and `offline` and `online` let you edit on both
-apart and watch the edits merge. The comment at the top of
-[`example/sync.dart`](example/sync.dart) lists every command and option.
+Press Enter on the first to make an engram. To bring in another, type `peer`
+on any device already in it, paste the invite it prints into the new one, and
+paste the reply back after `peer`. Then `note shop milk` on one shows up in
+`show shop` on the rest, `file <path>` sends a file, and `offline` and
+`online` let you edit apart and watch the edits merge. Devices pass on what
+they receive, so two that never meet still sync through a third. Each line
+starts with the time, for a rough idea of how long things take to cross. The
+comment at the top of [`example/sync.dart`](example/sync.dart) lists every
+command and option, and how to run many devices on one machine.
 
 ## Development
 

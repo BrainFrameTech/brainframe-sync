@@ -2,43 +2,76 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Two devices sync made-up notes and files. Run it on both, each with its
-// own folder for the files it receives:
+// Devices sync made-up notes and files. Run it on each, with its own folder
+// for the files it receives and a short name to tell it by:
 //
-//   dart run example/sync.dart --out received-a
-//   dart run example/sync.dart --out received-b
+//   dart run example/sync.dart --out received-a --name a
+//   dart run example/sync.dart --out received-b --name b
 //
-// Press Enter on the first: it makes a new engram and prints a code. Paste
-// that into the second, which prints a reply; paste the reply into the
-// first, then press Enter on the second. They find each other on the local
-// network, connect, and sync. The code carries the engram's key, which is
+// Press Enter on the first: it makes a new engram. To bring in another
+// device, type "peer" on any device already in it, which prints an invite.
+// Paste that into the new one, which prints a reply; type "peer " and paste
+// the reply on the inviting device, then press Enter on the new one. Bring in
+// as many as 32 this way. The inviting device lists the new one in a note
+// of its own, "devices of <its writer>", which syncs to the rest, so every
+// device learns every other. The invite carries the engram's key, which is
 // fine only because the notes are made up: it stands in for joining.
 //
-// Then type, on either:
+// Then type, on any:
 //
 //   note <name> <text>   adds a line to a note, held only in memory
 //   fill <name>          fills a note to the note limit: one full-size record
-//   file <path>          shares a file; the other device fetches it
+//   file <path>          shares a file; the others fetch it
 //   show <name>          prints a note as this device has it
 //   list                 lists the notes this device holds
+//   peer                 prints an invite for a new device
+//   peer <reply>         lets in the device that printed the reply
+//   devices              lists the devices this one knows
+//   call <host>:<port>   calls a device at that address too
 //   offline, online      leaves the network and comes back, notes kept
 //   quit                 stops; so does Ctrl+C
 //
+// Each line starts with the time, to the millisecond, so how long something
+// took to cross reads from two devices' lines, roughly: their clocks differ a
+// little, and printing takes time too.
+//
+// A device passes on what it receives, so devices that never meet still sync
+// through one that meets both.
+//
 // The first device sets the engram's caps, with --note-limit (bytes of a
-// note, from 64 to 131072) and --file-cap (bytes of a file); the code carries
-// them, since every device of an engram must have the same. A note or file
-// over them is refused before anything is sent.
+// note, from 64 to 131072) and --file-cap (bytes of a file); the invite
+// carries them, since every device of an engram must have the same. A note
+// or file over them is refused before anything is sent. A devices note
+// takes about 190 bytes for each device: past what the note limit holds, no
+// more can join, and at the smallest limits only two can be in the engram.
 //
-// With --state <file>, a device keeps its keys and its pairing there (never
-// the notes), and comes back as the same device when run again: it catches
-// up its notes from the other, and a file it was fetching picks up where it
-// stopped. The file holds the engram key; delete it when done.
+// With --state <file>, a device keeps its keys, its name and the devices it
+// knows there (never the notes), and comes back as the same device when run
+// again: it catches up its notes from the others, and a file it was fetching
+// picks up where it stopped. The file holds the engram key; delete it when
+// done.
 //
-// Without discovery, as between networks, give the first a fixed port and
-// the second its address, as for connect.dart:
+// Without discovery, as between networks, give a device a fixed port and the
+// others its address, with --call as many times as needed, as for
+// connect.dart:
 //
-//   dart run example/sync.dart --out a --port 7400 --no-discovery
-//   dart run example/sync.dart --out b --call 192.0.2.7:7400 --no-discovery
+//   dart run example/sync.dart --out a --name a --port 7400 --no-discovery
+//   dart run example/sync.dart --out b --name b --call 192.0.2.7:7400 \
+//       --no-discovery
+//
+// Many devices on one machine connect faster if each is called at its own
+// loopback address, as Linux answers at every 127.x.x.x: rounds of calls to
+// one address wait 30 seconds between them, whatever the port.
+//
+//   dart run example/sync.dart --out a --name a --port 7400 --no-discovery
+//   dart run example/sync.dart --out b --name b --port 7401 --no-discovery \
+//       --call 127.0.0.1:7400
+//   dart run example/sync.dart --out c --name c --port 7402 --no-discovery \
+//       --call 127.0.0.1:7400 --call 127.0.0.2:7401
+//
+// A new device connects to the one that let it in at once, and to the rest
+// within about 30 seconds; what they write reaches it through the first
+// meanwhile.
 //
 // It plays the app: it merges edits with crdt_lf, which the package itself
 // never does, and keeps files on disk, which the package never touches.
@@ -56,9 +89,9 @@ import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:cryptography/dart.dart';
 
 const _usage =
-    'Usage: sync.dart --out <folder> [--state <file>] '
+    'Usage: sync.dart --out <folder> [--name <name>] [--state <file>] '
     '[--note-limit <bytes>] [--file-cap <bytes>] [--port <port>] '
-    '[--call <host>:<port>] [--no-discovery]';
+    '[--call <host>:<port>]... [--no-discovery]';
 
 Future<void> main(List<String> arguments) async {
   final options = _Options.parse(arguments);
@@ -72,7 +105,7 @@ Future<void> main(List<String> arguments) async {
   );
   final _State state;
   try {
-    state = await _State.load(options.state);
+    state = await _State.load(options.state, options.name);
   } on FormatException catch (error) {
     stderr.writeln('Can\'t read ${options.state}: ${error.message}');
     exitCode = 1;
@@ -80,7 +113,10 @@ Future<void> main(List<String> arguments) async {
   }
   final restarted = state.pairing != null;
   if (restarted) {
-    _say('Back as the same device, from ${options.state}.');
+    _say('Back as ${state.name}, the same device, from ${options.state}.');
+    if (options.name case final name? when name != state.name) {
+      _say('Its name came with its state; --name is ignored.');
+    }
     if (options.limitsGiven) {
       _say(
         'The engram\'s caps came with its code; --note-limit and '
@@ -129,6 +165,14 @@ Future<void> main(List<String> arguments) async {
         device.show(rest);
       case 'list':
         device.list();
+      case 'peer' when rest.isEmpty:
+        device.invite();
+      case 'peer':
+        await device.admit(rest);
+      case 'devices':
+        device.listDevices();
+      case 'call' when rest.isNotEmpty:
+        device.call(rest);
       case 'offline':
         await device.offline();
       case 'online':
@@ -152,42 +196,61 @@ const _help = '''
   file <path>          shares a file
   show <name>          prints a note as this device has it
   list                 lists the notes this device holds
+  peer                 prints an invite for a new device
+  peer <reply>         lets in the device that printed the reply
+  devices              lists the devices this one knows
+  call <host>:<port>   calls a device at that address too
   offline, online      leaves the network and comes back
   quit                 stops''';
 
-void _say(String line) => stdout.writeln(line);
+/// Prints [line] after the time, to the millisecond.
+void _say(String line) {
+  final now = DateTime.now();
+  String two(int n) => '$n'.padLeft(2, '0');
+  stdout.writeln(
+    '${two(now.hour)}:${two(now.minute)}:${two(now.second)}.'
+    '${'${now.millisecond}'.padLeft(3, '0')} $line',
+  );
+}
+
+/// Prints [line] as it is, without the time: a code to copy, or a note's
+/// text.
+void _sayPlain(String line) => stdout.writeln(line);
 
 /// What the command line asked for.
 final class _Options {
   _Options({
     required this.out,
+    required this.name,
     required this.state,
     required this.noteLimit,
     required this.fileCap,
     required this.limitsGiven,
     required this.port,
-    required this.call,
+    required this.calls,
     required this.discovery,
   });
 
   final String out;
+  final String? name;
   final String? state;
   final int noteLimit;
   final int fileCap;
   final bool limitsGiven;
   final int port;
-  final (String, int)? call;
+  final List<(String, int)> calls;
   final bool discovery;
 
   /// Reads [arguments], or gives null if they make no sense.
   static _Options? parse(List<String> arguments) {
     String? out;
+    String? name;
     String? state;
     var noteLimit = EngramLimits.mostNoteLimit;
     var fileCap = 1 << 30;
     var limitsGiven = false;
     var port = 0;
-    (String, int)? call;
+    final calls = <(String, int)>[];
     var discovery = true;
     int? number(String text, int least, int most) {
       final given = int.tryParse(text);
@@ -201,12 +264,15 @@ final class _Options {
           discovery = false;
         case '--out' when more:
           out = arguments[++i];
+        case '--name' when more:
+          name = arguments[++i];
+          if (!_nameShape.hasMatch(name)) return null;
         case '--state' when more:
           state = arguments[++i];
         case '--note-limit' when more:
           final given = number(
             arguments[++i],
-            _leastNoteLimit,
+            EngramLimits.leastNoteLimit,
             EngramLimits.mostNoteLimit,
           );
           if (given == null) return null;
@@ -222,18 +288,9 @@ final class _Options {
           if (given == null) return null;
           port = given;
         case '--call' when more:
-          final given = arguments[++i];
-          final colon = given.lastIndexOf(':');
-          if (colon < 1) return null;
-          final host = given.substring(0, colon);
-          final at = number(given.substring(colon + 1), 1, 65535);
-          if (at == null) return null;
-          call = (
-            host.startsWith('[') && host.endsWith(']')
-                ? host.substring(1, host.length - 1)
-                : host,
-            at,
-          );
+          final given = _address(arguments[++i]);
+          if (given == null || calls.length >= 16) return null;
+          calls.add(given);
         default:
           return null;
       }
@@ -241,43 +298,83 @@ final class _Options {
     if (out == null) return null;
     return _Options(
       out: out,
+      name: name,
       state: state,
       noteLimit: noteLimit,
       fileCap: fileCap,
       limitsGiven: limitsGiven,
       port: port,
-      call: call,
+      calls: calls,
       discovery: discovery,
     );
   }
 }
 
+/// [text] as a host and port, as in 192.0.2.7:7400 or [2001:db8::1]:7400, or
+/// null.
+(String, int)? _address(String text) {
+  final colon = text.lastIndexOf(':');
+  if (colon < 1) return null;
+  final host = text.substring(0, colon);
+  final port = int.tryParse(text.substring(colon + 1));
+  if (port == null || port < 1 || port > 65535) return null;
+  return (
+    host.startsWith('[') && host.endsWith(']')
+        ? host.substring(1, host.length - 1)
+        : host,
+    port,
+  );
+}
+
 // --- Who is who ---
 
-/// The other device: how it connects, signs, and writes edits.
+/// The most devices an engram holds here, this one too: the connections one
+/// device keeps at once (ConnectionLimits.defaultPlaces).
+const _mostDevices = 32;
+
+/// What a name may be: short, and safe to print.
+final _nameShape = RegExp(r'^[A-Za-z0-9_-]{1,16}$');
+
+/// A device of the engram: how it connects, signs, and writes edits, and the
+/// name it goes by.
 typedef _Other = ({
   ConnectionKey connection,
   SigningKey signing,
   PeerId writer,
+  String name,
 });
 
-/// The engram the two devices share.
+/// The engram, and the other devices in it this one knows.
 typedef _Pairing = ({
   EnsembleId engram,
   EngramKey key,
   EngramLimits limits,
-  _Other other,
+  List<_Other> devices,
 });
 
-/// This device's keys and pairing: what --state keeps.
+/// This device's keys, name and engram: what --state keeps.
 final class _State {
-  _State._(this.connectionSeed, this.signingSeed, this.writer, this.pairing);
+  _State._(
+    this.connectionSeed,
+    this.signingSeed,
+    this.writer,
+    this.name,
+    this.pairing,
+  );
 
-  /// Reads [path], if given and there, or makes a new device.
-  static Future<_State> load(String? path) async {
+  /// Reads [path], if given and there, or makes a new device, called [name]
+  /// if given.
+  static Future<_State> load(String? path, String? name) async {
     final file = path == null ? null : File(path);
     if (file == null || !await file.exists()) {
-      return _State._(_random(32), _random(32), PeerId.generate(), null);
+      final writer = PeerId.generate();
+      return _State._(
+        _random(32),
+        _random(32),
+        writer,
+        name ?? writer.toString().substring(0, 6),
+        null,
+      );
     }
     if (await file.length() > 16 * 1024) {
       throw const FormatException('It is too long for a state file.');
@@ -288,14 +385,15 @@ final class _State {
     } on FormatException {
       throw const FormatException('It isn\'t a state file.');
     }
-    if (json is! Map<String, Object?> || json['version'] != 0) {
-      throw const FormatException('It isn\'t a version 0 state file.');
+    if (json is! Map<String, Object?> || json['version'] != 1) {
+      throw const FormatException('It isn\'t a version 1 state file.');
     }
     final pairing = json['pairing'];
     return _State._(
       _hexField(json, 'connection', 32),
       _hexField(json, 'signing', 32),
       _peerField(json, 'writer'),
+      _nameField(json),
       pairing is Map<String, Object?> ? _pairingFrom(pairing) : null,
     );
   }
@@ -303,36 +401,34 @@ final class _State {
   final Uint8List connectionSeed;
   final Uint8List signingSeed;
   final PeerId writer;
+  final String name;
   _Pairing? pairing;
 
   Future<void> save(String path) async {
     final pairing = this.pairing!;
     await File(path).writeAsString(
       jsonEncode({
-        'version': 0,
+        'version': 1,
         'connection': _hex(connectionSeed),
         'signing': _hex(signingSeed),
         'writer': writer.toString(),
+        'name': name,
         'pairing': {
           'engram': _hex(pairing.engram.bytes),
           'keyId': _hex(pairing.key.id.bytes),
           'secret': _hex(pairing.key.secret),
           'noteLimit': pairing.limits.noteLimit,
           'fileCap': pairing.limits.fileCap,
-          'other': {
-            'connection': pairing.other.connection.toString(),
-            'signing': _hex(pairing.other.signing.bytes),
-            'writer': pairing.other.writer.toString(),
-          },
+          'devices': [for (final other in pairing.devices) _fieldsOf(other)],
         },
       }),
     );
   }
 
   static _Pairing _pairingFrom(Map<String, Object?> json) {
-    final other = json['other'];
-    if (other is! Map<String, Object?>) {
-      throw const FormatException('Its pairing names no other device.');
+    final devices = json['devices'];
+    if (devices is! List<Object?> || devices.length >= _mostDevices) {
+      throw const FormatException('Its devices aren\'t a list it can hold.');
     }
     return (
       engram: EnsembleId(_hexField(json, 'engram', 16)),
@@ -341,13 +437,27 @@ final class _State {
         _hexField(json, 'secret', 32),
       ),
       limits: _limitsFrom(json),
-      other: _otherFrom(other),
+      devices: [
+        for (final other in devices)
+          if (other is Map<String, Object?>)
+            _otherFrom(other)
+          else
+            throw const FormatException('Its devices aren\'t devices.'),
+      ],
     );
   }
 }
 
-/// Introduces the two devices: one makes the engram and prints a code, the
-/// other pastes it and prints a reply. Null if input ends first.
+/// [other] as the fields of a code or the state file.
+Map<String, Object?> _fieldsOf(_Other other) => {
+  'connection': other.connection.toString(),
+  'signing': _hex(other.signing.bytes),
+  'writer': other.writer.toString(),
+  'name': other.name,
+};
+
+/// Makes a new engram, or joins one from an invite another device printed.
+/// Null if input ends first.
 Future<_Pairing?> _pair(
   _State me,
   _Options options,
@@ -355,71 +465,40 @@ Future<_Pairing?> _pair(
 ) async {
   final connection = await ConnectionKeyPair.fromPrivateKey(me.connectionSeed);
   final signing = await SigningKeyPair.fromSeed(me.signingSeed);
-  final mine = {
-    'connection': connection.publicKey.toString(),
-    'signing': _hex(signing.publicKey.bytes),
-    'writer': me.writer.toString(),
-  };
   _say(
-    'Press Enter to make a new engram on this device, or paste the code '
-    'the other device printed:',
+    'This is ${me.name}. Press Enter to make a new engram on it, or paste an '
+    'invite that "peer" printed on a device in one:',
   );
   if (!await lines.moveNext()) return null;
   var line = lines.current.trim();
 
   if (line.isEmpty) {
-    final engram = EnsembleId(_random(16));
-    final key = EngramKey(KeyId(_random(KeyId.length)), _random(32));
     final limits = EngramLimits(
       noteLimit: options.noteLimit,
       fileCap: options.fileCap,
     );
     _say(
       'A new engram, with a note limit of ${limits.noteLimit} bytes and a '
-      'file cap of ${limits.fileCap} bytes. Its code carries the engram '
-      'key, so use it only for made-up notes. Paste it into the other '
-      'device:',
+      'file cap of ${limits.fileCap} bytes. Type "peer" to invite another '
+      'device.',
     );
-    _say(
-      _encodeCode({
-        'kind': 'engram',
-        'engram': _hex(engram.bytes),
-        'keyId': _hex(key.id.bytes),
-        'secret': _hex(key.secret),
-        'noteLimit': limits.noteLimit,
-        'fileCap': limits.fileCap,
-        ...mine,
-      }),
+    return (
+      engram: EnsembleId(_random(16)),
+      key: EngramKey(KeyId(_random(KeyId.length)), _random(32)),
+      limits: limits,
+      devices: <_Other>[],
     );
-    _say('Then paste the reply it prints:');
-    while (await lines.moveNext()) {
-      try {
-        final reply = _decodeCode(lines.current);
-        if (reply['kind'] != 'reply' ||
-            !_same(_hexField(reply, 'engram', 16), engram.bytes)) {
-          throw const FormatException('That isn\'t a reply to this code.');
-        }
-        final other = _otherFrom(reply);
-        if (other.connection == connection.publicKey) {
-          throw const FormatException('That is this device\'s own code.');
-        }
-        return (engram: engram, key: key, limits: limits, other: other);
-      } on FormatException catch (error) {
-        _say('${error.message} Try again:');
-      }
-    }
-    return null;
   }
 
   while (true) {
     try {
       final code = _decodeCode(line);
-      if (code['kind'] != 'engram') {
-        throw const FormatException('That is a reply, not an engram\'s code.');
+      if (code['kind'] != 'invite') {
+        throw const FormatException('That is a reply, not an invite.');
       }
       final other = _otherFrom(code);
       if (other.connection == connection.publicKey) {
-        throw const FormatException('That is this device\'s own code.');
+        throw const FormatException('That is this device\'s own invite.');
       }
       final pairing = (
         engram: EnsembleId(_hexField(code, 'engram', 16)),
@@ -428,20 +507,25 @@ Future<_Pairing?> _pair(
           _hexField(code, 'secret', 32),
         ),
         limits: _limitsFrom(code),
-        other: other,
+        devices: [other],
       );
       if (options.limitsGiven) {
         _say(
-          'The engram\'s caps come with its code; --note-limit and '
+          'The engram\'s caps come with its invite; --note-limit and '
           '--file-cap are ignored.',
         );
       }
-      _say('Paste this reply into the other device:');
-      _say(
+      _say('On ${other.name}, type "peer " and paste this reply:');
+      _sayPlain(
         _encodeCode({
           'kind': 'reply',
           'engram': _hex(pairing.engram.bytes),
-          ...mine,
+          ..._fieldsOf((
+            connection: connection.publicKey,
+            signing: signing.publicKey,
+            writer: me.writer,
+            name: me.name,
+          )),
         }),
       );
       _say('Then press Enter here.');
@@ -498,19 +582,23 @@ _Other _otherFrom(Map<String, Object?> json) => (
   connection: ConnectionKey(_hexField(json, 'connection', 32)),
   signing: SigningKey(_hexField(json, 'signing', SigningKey.length)),
   writer: _peerField(json, 'writer'),
+  name: _nameField(json),
 );
 
-/// The smallest note limit the demo takes. A change costs about 20 bytes a
-/// character and 95 more, against a body cap of 24 bytes a character of the
-/// limit, so below about 24 a full note can't be sealed; 64 leaves room.
-const _leastNoteLimit = 64;
+String _nameField(Map<String, Object?> json) {
+  final name = json['name'];
+  if (name is! String || !_nameShape.hasMatch(name)) {
+    throw const FormatException('Its name isn\'t a name.');
+  }
+  return name;
+}
 
 EngramLimits _limitsFrom(Map<String, Object?> json) {
   final noteLimit = json['noteLimit'];
   final fileCap = json['fileCap'];
   if (noteLimit is! int ||
       fileCap is! int ||
-      noteLimit < _leastNoteLimit ||
+      noteLimit < EngramLimits.leastNoteLimit ||
       noteLimit > EngramLimits.mostNoteLimit ||
       fileCap < 0) {
     throw const FormatException('Its caps aren\'t ones an engram can have.');
@@ -585,9 +673,9 @@ final class _Note {
       records.entries.where((e) => e.value.merged);
 
   /// Merges each waiting change whose dependencies are in, until none is
-  /// left that can be. Says how many were.
-  int mergeWaiting() {
-    var count = 0;
+  /// left that can be. Gives the edits merged.
+  List<OperationId> mergeWaiting() {
+    final merged = <OperationId>[];
     var more = true;
     while (more) {
       more = false;
@@ -595,12 +683,12 @@ final class _Note {
         if (doc.importChanges([change]) == 1) {
           waiting.remove(change);
           records[change.id]!.merged = true;
-          count++;
+          merged.add(change.id);
           more = true;
         }
       }
     }
-    return count;
+    return merged;
   }
 }
 
@@ -614,6 +702,23 @@ DocumentId _idOf(String name) => DocumentId(
 
 /// The note that lists the files shared.
 final _filesNote = _idOf('files');
+
+/// What each device's devices note is called, after its writer: the note
+/// that lists every device it knows, so the others learn them. Only that
+/// device writes it, so any device that knows it can merge it whole.
+const _devicesOf = 'devices of ';
+
+/// A device as the devices note lists it.
+final _deviceLine = RegExp(
+  r'^device ([0-9a-f]{64}) ([0-9a-f]{64}) (\S{1,64}) ([A-Za-z0-9_-]{1,16})$',
+);
+
+String _lineOf(_Other device) =>
+    'device ${device.connection} ${_hex(device.signing.bytes)} '
+    '${device.writer} ${device.name}';
+
+/// An offer waiting to go on one session.
+typedef _Outgoing = ({_Note note, List<OfferEntry> entries, bool passingOn});
 
 /// A file listed in the files note.
 typedef _FileRef = ({
@@ -638,14 +743,9 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     this._signing, {
     required this._inStep,
   }) {
-    final pairing = _state.pairing!;
-    _signers = {
-      _state.writer: (key: _signing.publicKey, standing: WriterStanding.writer),
-      pairing.other.writer: (
-        key: pairing.other.signing,
-        standing: WriterStanding.writer,
-      ),
-    };
+    for (final other in _pairing.devices) {
+      _known[other.writer] = other;
+    }
     _checker = RecordChecker(policy: this, onAppError: _appFailed);
   }
 
@@ -665,12 +765,20 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   final _Options _options;
   final ConnectionKeyPair _connection;
   final SigningKeyPair _signing;
-  late final Map<PeerId, Signer> _signers;
   late final RecordChecker _checker;
   final _budget = RecordBudget();
   final _notes = <DocumentId, _Note>{};
-  final _sessions = <RecordSession>{};
+
+  /// Each session open, with its connection and the name of the device.
+  final _sessions = <RecordSession, ({Connection connection, String name})>{};
   SyncPeer? _peer;
+
+  /// The other devices this one knows, by the writer in their edits.
+  final _known = <PeerId, _Other>{};
+
+  /// Writers whose records were turned away because this device didn't know
+  /// them yet: once it does, it catches up again to take those records.
+  final _missed = <PeerId>{};
 
   /// False after a restart until it has caught up: an edit made before then
   /// wouldn't build on what this device wrote before it stopped.
@@ -692,7 +800,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     try {
       peer = await SyncPeer.start(
         engrams: () => [(ensemble: _engram, key: _connection)],
-        policy: _OnlyThem(_engram, _pairing.other.connection),
+        policy: _Members(this),
         discovery: _options.discovery ? MdnsDiscovery() : null,
         onConnection: _connected,
         onAppError: _appFailed,
@@ -704,17 +812,49 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       return;
     }
     _peer = peer;
-    if (_options.call case (final host, final port)) {
-      try {
-        peer.addKnownAddress(host, port, source: AddressSource.enteredByPerson);
-      } on ArgumentError catch (error) {
-        _say('Can\'t call $host:$port: ${error.message}');
-      }
+    for (final (host, port) in [..._options.calls, ..._calls]) {
+      _callAt(peer, host, port);
     }
     _say(
-      'Online, listening on port ${peer.port}, and looking for the other '
-      'device...',
+      'Online as ${_state.name}, listening on port ${peer.port}, and looking '
+      'for ${_known.isEmpty ? 'devices to invite' : 'the others'}...',
     );
+  }
+
+  /// Addresses given by "call", kept across "offline" and "online".
+  final _calls = <(String, int)>[];
+
+  void call(String address) {
+    final given = _address(address);
+    if (given == null) {
+      _say('That isn\'t an address: give it as <host>:<port>.');
+      return;
+    }
+    if (_calls.length + _options.calls.length >= 16) {
+      _say('It calls 16 addresses already.');
+      return;
+    }
+    _calls.add(given);
+    if (_peer case final peer?) {
+      if (_callAt(peer, given.$1, given.$2)) {
+        _say('Calling ${given.$1}:${given.$2} too.');
+      }
+    } else {
+      _say('It calls ${given.$1}:${given.$2} once "online".');
+    }
+  }
+
+  bool _callAt(SyncPeer peer, String host, int port) {
+    try {
+      return peer.addKnownAddress(
+        host,
+        port,
+        source: AddressSource.enteredByPerson,
+      );
+    } on ArgumentError catch (error) {
+      _say('Can\'t call $host:$port: ${error.message}');
+      return false;
+    }
   }
 
   Future<void> offline() async {
@@ -734,7 +874,18 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     await peer?.close();
   }
 
+  /// The name of the device with [key], as this device knows it.
+  String _nameOf(ConnectionKey key) =>
+      _known.values.where((d) => d.connection == key).firstOrNull?.name ??
+      'a device not known here';
+
+  /// The name of the device that writes as [writer].
+  String _writerName(PeerId writer) => writer == _state.writer
+      ? _state.name
+      : _known[writer]?.name ?? 'a writer not known here';
+
   void _connected(Connection connection) {
+    final name = _nameOf(connection.remote);
     final RecordSession session;
     try {
       session = RecordSession.over(
@@ -745,38 +896,258 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         budget: _budget,
         onAppError: _appFailed,
         onOtherVersion: (seen) => _say(
-          '! ${_labelOf(seen.document)}: the other device offered another '
-          'version of an edit held here.',
+          '! ${_labelOf(seen.document)}: $name offered another version of an '
+          'edit held here.',
         ),
         notes: this,
         files: this,
       );
     } on ArgumentError catch (error) {
-      _say('Not syncing with ${connection.address.address}: ${error.message}');
+      _say('Not syncing with $name: ${error.message}');
       return;
     }
-    _sessions.add(session);
-    _say('Connected to ${connection.address.address}. Catching up...');
+    _sessions[session] = (connection: connection, name: name);
+    _say(
+      'Connected to $name, at ${connection.address.address}. Catching up...',
+    );
+    // The devices notes first, this device's own before the rest, so that a
+    // device that doesn't know every writer yet learns them before catching
+    // up brings it their records. Usually they win that race; if not, see
+    // _learnDevices.
+    final own = _idOf('$_devicesOf${_state.writer}');
+    for (final note in [
+      ?_notes[own],
+      for (final note in _notes.values)
+        if (note.id != own && note.label.startsWith(_devicesOf)) note,
+    ]) {
+      _send(session, note, [
+        for (final MapEntry(key: edit, value: held) in note.merged)
+          (edit: edit, hash: held.hash, length: held.bytes.length),
+      ], passingOn: true);
+    }
     unawaited(
       session.done.then((end) {
         _sessions.remove(session);
-        _say('Disconnected (${end.name}).');
+        _say('Disconnected from $name (${end.name}).');
       }),
     );
-    unawaited(_catchingUp(session));
+    unawaited(_catchingUp(session, name));
   }
 
-  Future<void> _catchingUp(RecordSession session) async {
+  Future<void> _catchingUp(RecordSession session, String name) async {
     final result = await session.caughtUp;
     if (result == null || session.isEnded) return;
     if (result.complete) _inStep = true;
     _say(
-      'In step${result.complete ? '' : ', as far as it could get'}: '
+      'In step with $name${result.complete ? '' : ', as far as it could get'}: '
       '${result.bucketsDiffering} of $bucketCount buckets differed, '
       '${_count(result.notesAsked, 'note')} asked about, '
       '${result.notesWalked} walked back.',
     );
     _lookForFiles();
+  }
+
+  // --- The devices ---
+
+  /// Prints an invite for a new device to paste.
+  void invite() {
+    if (_known.length + 1 >= _mostDevices) {
+      _say('The engram has $_mostDevices devices already: no more fit.');
+      return;
+    }
+    _say(
+      'Paste this invite into the new device. It carries the engram key, so '
+      'use it only for made-up notes:',
+    );
+    _sayPlain(
+      _encodeCode({
+        'kind': 'invite',
+        'engram': _hex(_engram.bytes),
+        'keyId': _hex(_key.id.bytes),
+        'secret': _hex(_key.secret),
+        'noteLimit': _limits.noteLimit,
+        'fileCap': _limits.fileCap,
+        ..._fieldsOf(_me),
+      }),
+    );
+    _say('Then type "peer " here and paste the reply it prints.');
+  }
+
+  _Other get _me => (
+    connection: _connection.publicKey,
+    signing: _signing.publicKey,
+    writer: _state.writer,
+    name: _state.name,
+  );
+
+  /// Lets in the device whose reply is [code], and lists it in the devices
+  /// note, so the others learn it too.
+  Future<void> admit(String code) async {
+    final _Other other;
+    try {
+      final reply = _decodeCode(code);
+      if (reply['kind'] != 'reply' ||
+          !_same(_hexField(reply, 'engram', 16), _engram.bytes)) {
+        throw const FormatException(
+          'That isn\'t a reply to this engram\'s '
+          'invite.',
+        );
+      }
+      other = _otherFrom(reply);
+    } on FormatException catch (error) {
+      _say(error.message);
+      return;
+    }
+    if (other.writer == _state.writer ||
+        other.connection == _connection.publicKey) {
+      _say('That is this device\'s own reply.');
+      return;
+    }
+    if (_known.containsKey(other.writer) ||
+        _known.values.any((d) => d.connection == other.connection)) {
+      _say('${other.name} is in the engram already.');
+      return;
+    }
+    if (other.name == _state.name ||
+        _known.values.any((d) => d.name == other.name)) {
+      _say(
+        'A device called ${other.name} is in the engram already: start the '
+        'new one with another --name.',
+      );
+      return;
+    }
+    if (_known.length + 1 >= _mostDevices) {
+      _say('The engram has $_mostDevices devices already: no more fit.');
+      return;
+    }
+    if (!_inStep) {
+      _say('Catching up first: try again once in step.');
+      return;
+    }
+    // Every device the note doesn't list yet, this one and the new one too.
+    final listed = _listedDevices();
+    final ownNote = '$_devicesOf${_state.writer}';
+    final missing = [
+      for (final device in [_me, ..._known.values, other])
+        if (!listed.contains(device.writer)) _lineOf(device),
+    ];
+    final now = _notes[_idOf(ownNote)]?.text.value ?? '';
+    final size =
+        utf8.encode(now).length +
+        utf8.encode('${now.isEmpty ? '' : '\n'}${missing.join('\n')}').length;
+    final fits = size <= _limits.noteLimit;
+    if (!fits && _known.isNotEmpty) {
+      _say(
+        'Its devices note can\'t list ${other.name} under this engram\'s '
+        'note limit of ${_limits.noteLimit} bytes, so it can\'t join.',
+      );
+      return;
+    }
+    _learn(other);
+    await _saveState();
+    _say('${other.name} is in. It connects once Enter is pressed on it.');
+    if (fits) {
+      await _edit(ownNote, (note) {
+        final lines = missing.join('\n');
+        return (
+          note.text.value.isEmpty ? lines : '\n$lines',
+          'lists ${_count(missing.length, 'device')}',
+        );
+      });
+    } else {
+      _say(
+        'The note limit is too small to list devices: these two know each '
+        'other from their codes, but no third can join.',
+      );
+    }
+    _peer?.wantsToSend(_engram);
+  }
+
+  /// The writers this device's devices note lists.
+  Set<PeerId> _listedDevices() => {
+    for (final line in LineSplitter.split(
+      _notes[_idOf('$_devicesOf${_state.writer}')]?.text.value ?? '',
+    ))
+      if (_deviceFrom(line) case final device?) device.writer,
+  };
+
+  _Other? _deviceFrom(String line) {
+    final match = _deviceLine.firstMatch(line);
+    if (match == null) return null;
+    try {
+      return (
+        connection: ConnectionKey(_hexField({'h': match[1]}, 'h', 32)),
+        signing: SigningKey(_hexField({'h': match[2]}, 'h', 32)),
+        writer: PeerId.parse(match[3]!),
+        name: match[4]!,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _learn(_Other other) {
+    _known[other.writer] = other;
+    _pairing.devices.add(other);
+  }
+
+  Future<void> _saveState() async {
+    if (_options.state case final path?) await _state.save(path);
+  }
+
+  /// Learns each device [note] lists that this one doesn't know, and
+  /// catches up again if it turned away records any of them wrote.
+  Future<void> _learnDevices(_Note note) async {
+    final learned = <String>[];
+    var again = false;
+    for (final line in LineSplitter.split(note.text.value)) {
+      final device = _deviceFrom(line);
+      if (device == null ||
+          device.writer == _state.writer ||
+          _known.containsKey(device.writer) ||
+          _known.values.any((d) => d.connection == device.connection) ||
+          device.connection == _connection.publicKey) {
+        continue;
+      }
+      if (_known.length + 1 >= _mostDevices) {
+        _say('${device.name} left out: $_mostDevices devices are known here.');
+        continue;
+      }
+      _learn(device);
+      learned.add(device.name);
+      again = _missed.remove(device.writer) || again;
+    }
+    if (learned.isEmpty) return;
+    await _saveState();
+    _say('Knows ${learned.join(', ')} now, from ${note.label}.');
+    if (again && _sessions.isNotEmpty) {
+      _say(
+        'Records from them were turned away before: catching up again with '
+        '${_sessions.values.map((s) => s.name).join(', ')}, which calls '
+        'again in about 30 seconds.',
+      );
+      // Once the record being saved is acknowledged; calling again then
+      // starts a new catch-up with each.
+      Timer.run(() {
+        for (final session in [..._sessions.values]) {
+          session.connection.close();
+        }
+        _peer?.wantsToSend(_engram);
+      });
+      return;
+    }
+    _peer?.wantsToSend(_engram);
+  }
+
+  void listDevices() {
+    _say('  ${_state.name}: this device');
+    final connected = {for (final s in _sessions.values) s.connection.remote};
+    for (final device in _known.values) {
+      _say(
+        '  ${device.name}'
+        '${connected.contains(device.connection) ? ': connected' : ''}',
+      );
+    }
   }
 
   void _appFailed(Object error, StackTrace stack) =>
@@ -875,34 +1246,107 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         peer.wantsToSend(_engram);
         _say('Not connected: it goes once they meet.');
       } else {
-        _say('Offline: it goes once "online" meets the other device.');
+        _say('Offline: it goes once "online" meets another device.');
       }
       return;
     }
-    for (final session in [..._sessions]) {
-      unawaited(_offerTo(session, note, entries));
+    for (final session in [..._sessions.keys]) {
+      _send(session, note, entries, passingOn: false);
     }
+  }
+
+  /// Offers [entries], records received, to every device connected, so those
+  /// that never meet their writer get them too. Those held there already,
+  /// as by the device they came from, go unsaid.
+  void _passOn(_Note note, List<OfferEntry> entries) {
+    for (final session in [..._sessions.keys]) {
+      _send(session, note, entries, passingOn: true);
+    }
+  }
+
+  /// Offers waiting to go, for each session. One goes at a time, so a
+  /// session never has more than [maxOffersWaiting] waiting.
+  final _outbox = <RecordSession, List<_Outgoing>>{};
+
+  /// Queues [entries] for [session], with those of the offer before if it is
+  /// for the same note, up to [maxOfferEntries] in each.
+  void _send(
+    RecordSession session,
+    _Note note,
+    List<OfferEntry> entries, {
+    required bool passingOn,
+  }) {
+    final box = _outbox[session];
+    final start = box == null;
+    final queue = _outbox[session] ??= [];
+    for (final entry in entries) {
+      final last = queue.lastOrNull;
+      if (last != null &&
+          last.note == note &&
+          last.passingOn == passingOn &&
+          last.entries.length < maxOfferEntries) {
+        last.entries.add(entry);
+      } else if (queue.length < 256) {
+        queue.add((note: note, entries: [entry], passingOn: passingOn));
+      } else if (!passingOn) {
+        _say(
+          '${note.label}: not sent to ${_sessions[session]?.name}, too much '
+          'is waiting. It goes when they next meet.',
+        );
+        break;
+      }
+      // Passed on past that: it goes at the next catch-up.
+    }
+    if (start) unawaited(_drain(session));
+  }
+
+  Future<void> _drain(RecordSession session) async {
+    final queue = _outbox[session]!;
+    while (queue.isNotEmpty) {
+      final next = queue.removeAt(0);
+      await _offerTo(
+        session,
+        next.note,
+        next.entries,
+        passingOn: next.passingOn,
+      );
+    }
+    _outbox.remove(session);
   }
 
   Future<void> _offerTo(
     RecordSession session,
     _Note note,
-    List<OfferEntry> entries,
-  ) async {
+    List<OfferEntry> entries, {
+    bool passingOn = false,
+  }) async {
+    final name = _sessions[session]?.name ?? 'a device';
     final List<RecordAnswer> answers;
     try {
       answers = await session.offer(note.id, entries);
-    } on StateError {
-      _say(
-        '${note.label}: not sent, the connection closed. It goes when '
-        'they next meet.',
-      );
+    } on SessionEnded {
+      if (!passingOn) {
+        _say(
+          '${note.label}: not sent to $name, the connection closed. It goes '
+          'when they next meet.',
+        );
+      }
+      return;
+    } on StateError catch (error) {
+      if (!passingOn) {
+        _say(
+          '${note.label}: not sent to $name: ${error.message} It goes when '
+          'they next meet.',
+        );
+      }
       return;
     }
     for (final (i, answer) in answers.indexed) {
+      if (passingOn && answer is NotWanted) continue;
       _say(
-        '→ ${note.label}: ${_answer(answer)}, '
-        '${_size(entries[i].length)}',
+        '→ $name, ${note.label}: ${_answer(answer)}, '
+        '${_size(entries[i].length)}'
+        '${passingOn ? ', passed on' : ''}',
       );
     }
   }
@@ -925,7 +1369,7 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     );
     // Each line whole, unless it is long.
     for (final line in LineSplitter.split(text)) {
-      _say(
+      _sayPlain(
         line.length > 200
             ? '${line.substring(0, 200)}... (${line.length - 200} more)'
             : line,
@@ -951,8 +1395,19 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   // --- RecordPolicy ---
 
   @override
-  Future<Signer?> signerOf(EnsembleId engram, PeerId writer) async =>
-      engram == _engram ? _signers[writer] : null;
+  Future<Signer?> signerOf(EnsembleId engram, PeerId writer) async {
+    if (engram != _engram) return null;
+    if (writer == _state.writer) {
+      return (key: _signing.publicKey, standing: WriterStanding.writer);
+    }
+    final other = _known[writer];
+    if (other == null) {
+      // Turned away for now: kept, a few, to catch up again once known.
+      if (_missed.length < _mostDevices) _missed.add(writer);
+      return null;
+    }
+    return (key: other.signing, standing: WriterStanding.writer);
+  }
 
   @override
   Future<EngramKey?> engramKey(EnsembleId engram, KeyId id) async =>
@@ -997,7 +1452,8 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
       _aside.add((check: check, record: record));
       if (_aside.length > 64) _aside.removeAt(0);
       _say(
-        '← ${_labelOf(header.document)}: $verdict, kept aside, not '
+        '← ${_labelOf(header.document)}, by '
+        '${_writerName(header.edit.peerId)}: $verdict, kept aside, not '
         'merged.',
       );
       return;
@@ -1016,11 +1472,23 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     note.waiting.add(check.change!);
     final merged = note.mergeWaiting();
     _say(
-      '← ${note.label}: $verdict, ${_size(record.length)}'
-      '${merged > 1 ? ', and ${merged - 1} waiting merged with it' : ''}'
+      '← ${note.label}, by ${_writerName(header.edit.peerId)}: $verdict, '
+      '${_size(record.length)}'
+      '${merged.length > 1 ? ', and ${merged.length - 1} waiting merged with '
+                'it' : ''}'
       '${note.waiting.isEmpty ? '' : ', ${note.waiting.length} waiting'}.',
     );
-    if (merged > 0 && note.id == _filesNote) _lookForFiles();
+    if (merged.isEmpty) return;
+    _passOn(note, [
+      for (final edit in merged)
+        (
+          edit: edit,
+          hash: note.records[edit]!.hash,
+          length: note.records[edit]!.bytes.length,
+        ),
+    ]);
+    if (note.label.startsWith(_devicesOf)) await _learnDevices(note);
+    if (note.id == _filesNote) _lookForFiles();
   }
 
   // --- NoteIndex, over merged records only ---
@@ -1224,20 +1692,54 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     unawaited(_fetchNext());
   }
 
-  /// Fetches the files queued, one at a time.
+  /// Fetches the files queued, one at a time, from the first device
+  /// connected that holds each.
   Future<void> _fetchNext() async {
     if (_fetching || _queue.isEmpty || _sessions.isEmpty) return;
     _fetching = true;
     final file = _queue.removeAt(0);
     try {
-      await _fetch(file, _sessions.first);
+      var held = false;
+      for (final session in [..._sessions.keys]) {
+        if (session.isEnded) continue;
+        if (await _fetch(file, session)) {
+          held = true;
+          break;
+        }
+      }
+      if (!held) _notHeldAnywhere(file);
     } finally {
       _fetching = false;
     }
     unawaited(_fetchNext());
   }
 
-  Future<void> _fetch(_FileRef file, RecordSession session) async {
+  /// How many times each file held by no device connected was asked for.
+  final _asked = <String, int>{};
+
+  /// Asks again every 5 seconds for 5 minutes, as a device passing it on may
+  /// not have it yet, then when they next meet.
+  void _notHeldAnywhere(_FileRef file) {
+    _queued.remove(file.hex);
+    final times = _asked[file.hex] = (_asked[file.hex] ?? 0) + 1;
+    if (times == 1) {
+      _say(
+        '${file.name}: no device connected could send it yet. Asking again '
+        'every 5 seconds for a while.',
+      );
+    }
+    if (times < 60) {
+      Timer(const Duration(seconds: 5), _lookForFiles);
+    } else {
+      _asked.remove(file.hex);
+      _say('${file.name}: still not held. Asked again when they next meet.');
+    }
+  }
+
+  /// Fetches [file] from [session]'s device. False if that device doesn't
+  /// hold it, or the connection ended midway, so another may be asked.
+  Future<bool> _fetch(_FileRef file, RecordSession session) async {
+    final from = _sessions[session]?.name ?? 'a device';
     final out = Directory(_options.out);
     await out.create(recursive: true);
     final there = File('${out.path}/${file.name}');
@@ -1245,23 +1747,17 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         await there.length() == file.size &&
         _same(await _hashOf(there.openRead()), file.sha256)) {
       _say('${file.name} is here already.');
-      _done.add(file.hex);
-      _queued.remove(file.hex);
-      return;
+      await _keep(file, there);
+      return true;
     }
     // Named by its hash, never by a name the other device chose.
     final arrival = _Arrival(
       File('${out.path}/.${file.hex}.part'),
       file.name,
       file.size,
+      from,
     );
     final held = arrival.held;
-    _say(
-      held > 0
-          ? 'Fetching ${file.name}, ${file.size} bytes: $held held from '
-                'before.'
-          : 'Fetching ${file.name}, ${file.size} bytes...',
-    );
     final FileResult result;
     try {
       result = await session.fetchFile((
@@ -1272,61 +1768,80 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     } on StateError catch (error) {
       _say('${file.name} waits: ${error.message}');
       _queued.remove(file.hex);
-      return;
+      return true;
+    } on SessionEnded {
+      _say('${file.name} waits: the connection to $from closed.');
+      _queued.remove(file.hex);
+      return true;
     } finally {
       await arrival.close();
     }
+    if (result.outcome == FileOutcome.notHeld) return false;
     _queued.remove(file.hex);
+    _asked.remove(file.hex);
     switch (result.outcome) {
       case FileOutcome.arrived:
         final kept = await _unused(there);
         await arrival.part.rename(kept.path);
-        _done.add(file.hex);
+        await _keep(file, kept);
         _say(
-          '← ${file.name}: arrived, SHA-256 checked, ${file.size} bytes, '
+          '← ${file.name}, from $from: arrived, SHA-256 checked, '
+          '${file.size} bytes${held > 0 ? ', $held of them held from before' : ''}, '
           'in ${kept.path}.',
         );
       case FileOutcome.differs:
         await arrival.part.delete();
         _done.add(file.hex);
         _say(
-          '← ${file.name}: arrived, but its SHA-256 isn\'t the one '
-          'listed. Not kept.',
+          '← ${file.name}, from $from: arrived, but its SHA-256 isn\'t the '
+          'one listed. Not kept.',
         );
       case FileOutcome.notHeld:
-        _say(
-          '${file.name}: the other device doesn\'t hold it now. Asked '
-          'again when they next meet.',
-        );
+        break;
       case FileOutcome.appFailed:
         _done.add(file.hex);
         _say('${file.name}: couldn\'t write it to ${_options.out}.');
       case FileOutcome.ended:
         _say(
-          '${file.name}: stopped with the connection, at '
-          '${result.kept} bytes. It picks up there when they next meet.',
+          '${file.name}: stopped with the connection to $from, at '
+          '${result.kept} bytes. It picks up there from whichever device '
+          'holds it.',
         );
+        return false;
       case FileOutcome.stalled ||
           FileOutcome.badPiece ||
           FileOutcome.senderFailed ||
           FileOutcome.busy:
         _say(
-          '${file.name}: ${result.outcome.name}, at ${result.kept} '
-          'bytes. Trying again in 5 seconds.',
+          '${file.name}, from $from: ${result.outcome.name}, at '
+          '${result.kept} bytes. Trying again in 5 seconds.',
         );
         Timer(const Duration(seconds: 5), _lookForFiles);
     }
+    return true;
+  }
+
+  /// Keeps [file], now at [there], and shares it in turn, so devices that
+  /// never meet its sharer can fetch it from here.
+  Future<void> _keep(_FileRef file, File there) async {
+    _done.add(file.hex);
+    _queued.remove(file.hex);
+    _shared[await fileName(_key, file.sha256)] = (
+      path: there.absolute.path,
+      size: file.size,
+    );
   }
 }
 
 /// Where a file being fetched goes: a part file named by its hash, kept
 /// across restarts so the fetch can pick up where it stopped.
 final class _Arrival implements FileTarget, FileSink {
-  _Arrival(this.part, this._name, this._size);
+  _Arrival(this.part, this._name, this._size, this._from);
 
   final File part;
   final String _name;
   final int _size;
+  final String _from;
   RandomAccessFile? _file;
   var _written = 0;
   var _shown = 0;
@@ -1349,12 +1864,12 @@ final class _Arrival implements FileTarget, FileSink {
     _file = file;
     _written = keep;
     _shown = keep * 4 ~/ (_size == 0 ? 1 : _size);
-    if (keep > 0) {
-      _say(
-        'Picking up $_name at byte $keep of $_size: the bytes before '
-        'were checked again.',
-      );
-    }
+    _say(
+      keep > 0
+          ? 'Picking up $_name from $_from at byte $keep of $_size: the '
+                'bytes before were checked again.'
+          : 'Fetching $_name from $_from, $_size bytes...',
+    );
     return this;
   }
 
@@ -1378,20 +1893,25 @@ final class _Arrival implements FileTarget, FileSink {
   }
 }
 
-/// Lets in the other device, and nobody else.
-final class _OnlyThem implements ConnectionPolicy {
-  _OnlyThem(this._engram, this._them);
+/// Lets in the devices this one knows, and nobody else. The manager asks
+/// each round, so a device learned is called from the next.
+final class _Members implements ConnectionPolicy {
+  _Members(this._device);
 
-  final EnsembleId _engram;
-  final ConnectionKey _them;
+  final _Device _device;
 
   @override
   Future<Standing> standingOf(EnsembleId ensemble, ConnectionKey key) async =>
-      ensemble == _engram && key == _them ? Standing.member : Standing.stranger;
+      ensemble == _device._engram &&
+          _device._known.values.any((d) => d.connection == key)
+      ? Standing.member
+      : Standing.stranger;
 
   @override
-  Stream<ConnectionKey> membersOf(EnsembleId ensemble) =>
-      Stream.fromIterable([if (ensemble == _engram) _them]);
+  Stream<ConnectionKey> membersOf(EnsembleId ensemble) => Stream.fromIterable([
+    if (ensemble == _device._engram)
+      for (final device in [..._device._known.values]) device.connection,
+  ]);
 }
 
 // --- Small helpers ---
