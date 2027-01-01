@@ -897,6 +897,31 @@ void main() {
       timeout: short,
     );
 
+    test(
+      'a made-up offer of an edit keeps no one else from bringing it',
+      () async {
+        final budget = RecordBudget();
+        final (raw, theirs) = MemoryChannel.pair();
+        final (c2, d2) = MemoryChannel.pair();
+        final hostile = Device(channel: theirs, budget: budget, peer: 'h');
+        final y = Device(channel: c2);
+        final b2 = Device(channel: d2, budget: budget, peer: 'y');
+        final real = await y.write(1);
+        await raw.send(helloFor(Device.limits0));
+        // The same edit under another hash, never sent.
+        await raw.send(offerMessage([fakeEntry(1, real.length)]));
+        while (budget.claimed == 0) {
+          await pumpEventQueue();
+        }
+        expect(await y.session.offer(document, [real]), [
+          const Stored(Verdict.accepted, VerdictReason.checksOut),
+        ]);
+        expect(b2.store.saveCalls, 1);
+        hostile.session.close();
+      },
+      timeout: short,
+    );
+
     test('another version of an edit held is not fetched, but told', () async {
       final (a, b) = pair();
       final one = await a.write(1);
@@ -928,6 +953,50 @@ void main() {
         const Stored(Verdict.accepted, VerdictReason.checksOut),
       ]);
     }, timeout: short);
+
+    test('a record granted before its sender stopped being a member is not '
+        'saved', () async {
+      var member = true;
+      final (ca, cb) = MemoryChannel.pair();
+      final a = Device(channel: ca);
+      final b = Device(channel: cb, mayExchange: () => member);
+      final one = await a.write(1);
+      final gate = ca.gate = Gate();
+      final offered = a.session.offer(document, [one]);
+      while (!cb.sent.any((m) => m[0] == TransportType.grant)) {
+        gate.release();
+        await pumpEventQueue();
+      }
+      member = false;
+      ca.gate = null;
+      gate.release(100);
+      expect(await offered, [const Refused(Refusal.notSaved)]);
+      expect(b.store.saveCalls, 0);
+    }, timeout: short);
+
+    test(
+      'a record granted is not sent once the receiver stops being a member',
+      () async {
+        final (ca, cb) = MemoryChannel.pair();
+        // b stops being a member the moment it grants.
+        final a = Device(
+          channel: ca,
+          mayExchange: () => !cb.sent.any((m) => m[0] == TransportType.grant),
+        );
+        Device(channel: cb);
+        final one = await a.write(1);
+        unawaited(
+          a.session.offer(document, [one]).then((_) {}, onError: (_) {}),
+        );
+        while (!cb.sent.any((m) => m[0] == TransportType.grant)) {
+          await pumpEventQueue();
+        }
+        await pumpEventQueue(times: 100);
+        expect(ca.sent.where((m) => m[0] == TransportType.piece), isEmpty);
+        a.session.close();
+      },
+      timeout: short,
+    );
 
     test('an app slow to give a record holds up nothing else', () async {
       final (a, b) = pair();

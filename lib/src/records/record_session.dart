@@ -186,7 +186,10 @@ final class RecordSession {
         appTime: limits.appTime,
         link: CatchUpLink(
           send: _queue,
-          offer: offer,
+          // Catching up waits for each of its offers, so has at most one
+          // waiting, and it must not be turned away for the app's.
+          offer: (document, entries) =>
+              _offer(document, entries, capped: false),
           mayExchange: _mayExchange,
           onAppError: _onAppError,
           broken: _Broken.new,
@@ -450,7 +453,13 @@ final class RecordSession {
   Future<List<RecordAnswer>> offer(
     DocumentId document,
     List<OfferEntry> entries,
-  ) async {
+  ) => _offer(document, entries, capped: true);
+
+  Future<List<RecordAnswer>> _offer(
+    DocumentId document,
+    List<OfferEntry> entries, {
+    required bool capped,
+  }) async {
     if (entries.isEmpty || entries.length > maxOfferEntries) {
       throw ArgumentError.value(
         entries.length,
@@ -467,16 +476,16 @@ final class RecordSession {
         );
       }
     }
-    if (_offersWaiting >= maxOffersWaiting) {
+    if (capped && _offersWaiting >= maxOffersWaiting) {
       throw StateError('Too many offers are waiting.');
     }
     final before = _lastTurn;
     final turn = Completer<void>();
     _lastTurn = turn.future;
-    _offersWaiting++;
+    if (capped) _offersWaiting++;
     try {
       await before;
-      _offersWaiting--;
+      if (capped) _offersWaiting--;
       return await _offerNow(document, entries);
     } finally {
       turn.complete();
@@ -569,7 +578,9 @@ final class RecordSession {
   Future<_Piece?> _nextPiece() async {
     while (true) {
       final offer = _ours;
-      if (offer == null || isEnded) return null;
+      // Nothing more for a peer no longer a member, even of records it was
+      // granted: it drops them as stalled.
+      if (offer == null || isEnded || !_mayExchange()) return null;
       var sending = _sending;
       if (sending == null) {
         if (_toSend.isEmpty) return null;
@@ -706,7 +717,7 @@ final class RecordSession {
   );
 
   Object _keyOf(_TheirOffer offer, int i) =>
-      (engram, offer.document, offer.entries[i].edit);
+      (engram, offer.document, offer.entries[i].edit, offer.entries[i].hash);
 
   // Works out which entries to want: those the app doesn't hold and no other
   // connection is bringing, named once, and small enough to take.
@@ -865,7 +876,18 @@ final class RecordSession {
     _startClocks(offer);
     // One at a time, in the order they arrived: they come in dependency
     // order, and each must be saved before the next is checked against it.
-    _saving = _saving.then((_) => _checkAndSave(offer, bit, record));
+    _saving = _saving
+        .then((_) => _checkAndSave(offer, bit, record))
+        .then(
+          (_) {},
+          onError: (Object error, StackTrace stack) {
+            // Never meant to happen: checking and saving catch what they know
+            // of. Anything else ends the session, rather than leave every record
+            // after it unchecked.
+            _onAppError(error, stack);
+            _end(SessionEnd.appFailed);
+          },
+        );
   }
 
   Future<void> _checkAndSave(_TheirOffer offer, int i, Uint8List record) async {
@@ -928,6 +950,8 @@ final class RecordSession {
     OfferEntry entry,
     Uint8List record,
   ) async {
+    // From a peer no longer a member, even if granted before.
+    if (!_mayExchange()) return (const Refused(Refusal.notSaved), null);
     final RecordCheck check;
     try {
       check = await _checker.check(

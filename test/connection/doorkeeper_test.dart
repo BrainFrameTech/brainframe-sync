@@ -187,6 +187,25 @@ void main() {
     });
   });
 
+  test('a call that runs out of time counts as 5 failures', () {
+    fakeAsync((async) {
+      expect(Doorkeeper.timedOutCounts, 5);
+      // Four places held silent, twice: 40 failures, not 8.
+      for (var round = 0; round < 2; round++) {
+        final lines = [
+          for (var i = 0; i < limits.unprovedFromOneAddress; i++)
+            arrive('10.0.0.1').$1,
+        ];
+        async.elapse(limits.handshakeTime);
+        expect(lines.every((line) => line.destroyed), isTrue);
+      }
+      final (refused, _) = arrive('10.0.0.1');
+      expect(refused.listened, isFalse);
+      final (other, _) = arrive('10.0.0.2');
+      expect(other.destroyed, isFalse);
+    });
+  });
+
   test('strangers and callers who hang up count as failures', () {
     fakeAsync((async) {
       final stranger = ConnectionKeyPair.generate();

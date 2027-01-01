@@ -1285,6 +1285,27 @@ void main() {
     }
   });
 
+  test(
+    'a start for a file held whole, only being checked, breaks the protocol',
+    () async {
+      final by = Raw();
+      await by.open();
+      final file = bytesOf(2 * filePiece + 3);
+      final hold = Completer<void>();
+      final result = by.node.session.fetchFile(
+        wantOf(await shaOf(file), file.length),
+        _SlowHeld(file, hold.future),
+      );
+      await pumpEventQueue();
+      // Never asked for: a start now can only be the other side's guess.
+      await by.send([TransportType.fileStart, 0, 0]);
+      expect(await by.ended, SessionEnd.protocolBroken);
+      hold.complete();
+      expect((await result).outcome, isNot(FileOutcome.notHeld));
+    },
+    timeout: short,
+  );
+
   test('a start after a stall is let through', () async {
     final by = Raw();
     await by.open();
@@ -1544,4 +1565,24 @@ final class _Hanging implements FileTarget, FileSink {
 
   @override
   Future<void> close() => _target.close();
+}
+
+/// Holds [_file] whole, and reads it back only once [_hold] ends.
+final class _SlowHeld implements FileTarget {
+  _SlowHeld(this._file, this._hold);
+
+  final Uint8List _file;
+  final Future<void> _hold;
+
+  @override
+  int get held => _file.length;
+
+  @override
+  Stream<List<int>> readHeld(int length) async* {
+    await _hold;
+    yield Uint8List.sublistView(_file, 0, length);
+  }
+
+  @override
+  Future<FileSink> openAt(int keep) => throw StateError('Not to be opened.');
 }

@@ -228,7 +228,7 @@ These are starting values, private to each device, so they can change freely.
 | Incoming connections not yet proved | 16, and 4 from one address |
 | Handshakes being computed | 1 at a time |
 | Time to finish a handshake | 10 seconds |
-| Failed calls from one address | 30 a minute, then refused unread |
+| Failed calls from one address | 30 a minute, then refused unread; one that runs out of time counts as 5 |
 | Outgoing calls in progress | 4 |
 | Wait before calling a failed address again | 30 seconds, doubling to 1 hour |
 | Members remembered as not at an address | 4,096, each for 1 hour |
@@ -315,6 +315,15 @@ of 3 other members each needs 5 knocks; one with 12 engrams of 8 needs 12, or
 24 a minute at the first wait of 30 seconds. So the limit is 30. At 30 a
 minute, refusing an address with five engrams costs a Pi 4 about 2.4 seconds a
 minute, or 4% of one core.
+
+**A call that runs out of time counts as 5 failures.** Holding places is the
+attack: an address keeps its 4 unproved places by calling and saying nothing,
+and at one failure each, 4 places every 10 seconds is 24 a minute, never
+refused. So 4 addresses could hold all 16 places for good. An honest call that
+fails ends at once, when its knock isn't answered, so it rarely runs out of
+time. At 5 each, an address holding its places is refused in its second round,
+20 seconds in, until its minute is up: holding all 16 takes about 12 addresses
+instead of 4.
 
 **A limit only counts once something enforces it.** any-sync configures a rate
 limit that none of its servers ever turns on. Each limit here gets a test that
