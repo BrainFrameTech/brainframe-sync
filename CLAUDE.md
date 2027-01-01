@@ -24,6 +24,8 @@ merging.
 - **Use `crdt_lf` for its types only**, through `lib/src/crdt_types.dart`:
   `Change`, `OperationId`, `PeerId`, `VersionVector` and `HybridLogicalClock`.
   Never `CRDTDocument`, text handlers, snapshot imports or `crdt_lf_sqlite`.
+  The examples play the app, so they may merge with `crdt_lf` and keep files;
+  `lib/` never does.
 - **The wire format is ours**, with its own version number. An edit record has
   a signed header that every member can read, and an encrypted body holding one
   `crdt_lf` change. After decrypting, check that the edit ID and dependencies

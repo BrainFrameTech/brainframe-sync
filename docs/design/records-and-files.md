@@ -619,6 +619,42 @@ is an ordinary edit record, and this is about moving the bytes.
   meet again, a file over the cap is refused before its first byte, and a
   transfer stopped with Ctrl+C picks up where it stopped.
 
+**Settled while building it, on 2026-12-31:**
+
+- **The caps travel in the code.** Only the first device takes `--note-limit`
+  and `--file-cap`; its code carries them, so both have the same, as every
+  peer of an engram must (N124). Given different caps, the receiver would
+  close the connection on an offer over its own, and catch-up would offer it
+  again on every reconnect. So a refusal for size shows at the sender: a note
+  past the limit is refused before sealing, and a file over the cap before
+  its first byte.
+- **`--state <file>` keeps a device's keys and pairing,** never its notes. Run
+  again with it, a device comes back as the same writer, refuses edits until
+  it has caught up, and pulls its notes back from the other. A fetch it was
+  making picks up from the last whole piece of the part file in `--out`.
+- **A file reaches the other device through a note.** `file <path>` adds a
+  line to the note called `files`: the file's SHA-256, size, sharer and name.
+  The other device fetches each file listed there once that edit is merged,
+  and again after each catch-up until it has it. The part file is named by
+  the hash, never by the name the other device chose.
+- **`offline` and `online`** close the network side and start it again, notes
+  kept, so the two can edit apart on one machine.
+- **The pasting device starts its network only once its reply is pasted,**
+  when the person presses Enter. A call that fails waits 30 seconds or more
+  before the next, so calling before the first device is listening would
+  stall the demo.
+- **Only merged records count as accepted** in the demo's note index. One the
+  checker accepts while what it builds on is still pending waits with it, and
+  both join once they can be merged.
+- **The receiver sees no verdict for a record it rejects or already holds:**
+  `save` is never called for those, and catch-up's own offers report nothing
+  to the app. Each device prints what it saved and what its own offers were
+  told; a hook for every verdict is left for when BrainFrame needs one.
+- **`test/example_sync_test.dart` runs it** as two processes on loopback,
+  typing into each: edits crossing, a full-size record, edits made apart
+  merging, both caps refused at the sender, and a file stopped by Ctrl+C
+  picking up after a restart with `--state`.
+
 ## How we will know it works
 
 - A record or file over its cap is refused before anything is kept, and one

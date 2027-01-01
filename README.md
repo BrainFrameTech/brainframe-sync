@@ -6,15 +6,16 @@ Dart package. It is meant to exchange signed, encrypted edit records between
 peers that keep the same [`crdt_lf`](https://pub.dev/packages/crdt_lf)
 documents.
 
-> **Status: early.** Peers can find each other on a local network and connect,
-> but not sync yet. The protocol will be unstable and unreviewed for some time.
-> Do not use it for real data.
+> **Status: early.** Two devices can find each other, connect, and sync
+> made-up notes and files, but key rotation, membership changes and snapshots
+> aren't designed yet. The protocol will be unstable and unreviewed for some
+> time. Do not use it for real data.
 
 ## What it covers
 
 The package handles networking and record checking. For each record that
-arrives, it will tell the app whether to accept, quarantine, hold or reject it,
-and why.
+arrives, it tells the app whether to accept, quarantine, hold or reject it, and
+why.
 
 It does not store anything or merge edits. The app owns its files, database and
 documents, and acts on what the package reports.
@@ -91,6 +92,19 @@ its address:
 dart run example/connect.dart --port 7400 --no-discovery
 dart run example/connect.dart --call 192.0.2.7:7400 --no-discovery
 ```
+
+This one syncs made-up notes and files between two devices, each with its own
+folder for the files it receives:
+
+```bash
+dart run example/sync.dart --out received
+```
+
+Press Enter on one to make an engram, and paste the code it prints into the
+other. Then `note shop milk` on one shows up in `show shop` on the other,
+`file <path>` sends a file, and `offline` and `online` let you edit on both
+apart and watch the edits merge. The comment at the top of
+[`example/sync.dart`](example/sync.dart) lists every command and option.
 
 ## Development
 
