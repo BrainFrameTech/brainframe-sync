@@ -234,9 +234,9 @@ void main() {
       expect(int.parse(big[1]!), greaterThan(2 * 1024));
       // What another device wrote is printed with its control characters
       // shown as ?, so it can't work the terminal.
-      a.type('note esc a\u001b[2Jb');
+      a.type('note esc a\u001b[2Jb\u202ec');
       await b.waitFor(RegExp(r'^← esc, by a: accepted'));
-      expect(await b.showText('esc'), 'a?[2Jb');
+      expect(await b.showText('esc'), 'a?[2Jb?c');
 
       b.type('show big');
       await b.waitFor(RegExp(r'^big: 131072 bytes in 1 line, 2 records$'));

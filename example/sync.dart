@@ -220,8 +220,14 @@ const _help = '''
 /// [line] with every control character but a line break shown as `?`, as
 /// much of what is printed comes from other devices: a name or a note's text
 /// could otherwise work the terminal.
-String _printable(String line) =>
-    line.replaceAll(RegExp('[\u0000-\u0009\u000b-\u001f\u007f-\u009f]'), '?');
+String _printable(String line) => line.replaceAll(
+  // Controls, and the format characters that reorder or hide text.
+  RegExp(
+    '[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f'
+    '\u202a-\u202e\u2060-\u2069\ufeff]',
+  ),
+  '?',
+);
 
 /// Prints [line] after the time, to the millisecond.
 void _say(String line) {
@@ -1196,7 +1202,11 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
 
   void _learn(_Other other) {
     _known[other.writer] = other;
-    _devicesNotes[_idOf('$_devicesOf${other.writer}')] = other.writer;
+    final id = _idOf('$_devicesOf${other.writer}');
+    _devicesNotes[id] = other.writer;
+    if (_notes[id] case final held? when !_onlyBy(held, other.writer)) {
+      _keepOnlyOwner(held, other.writer);
+    }
     _pairing.devices.add(other);
   }
 
@@ -1261,6 +1271,41 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     }
     if (again) _catchUpAgain();
     _peer?.wantsToSend(_engram);
+  }
+
+  /// Builds [note] again from [owner]'s edits alone, dropping the rest: a
+  /// member wrote into it before this device knew whose it was. An owner
+  /// never merges another's edit into its own devices note, so its edits
+  /// never build on one.
+  void _keepOnlyOwner(_Note note, PeerId owner) {
+    final clean = _Note(note.id, _state.writer);
+    final theirs = [
+      for (final change in note.doc.exportChanges())
+        if (change.id.peerId == owner) change,
+    ]..sort((a, b) => a.id.hlc.compareTo(b.id.hlc));
+    var dropped = 0;
+    for (final MapEntry(key: edit, value: held) in note.records.entries) {
+      if (edit.peerId == owner) {
+        clean.records[edit] = held;
+      } else {
+        dropped++;
+        _heldBytes -= held.bytes.length;
+      }
+    }
+    for (final change in note.waiting) {
+      if (change.id.peerId == owner) clean.waiting.add(change);
+    }
+    for (final held in clean.records.values) {
+      held.merged = false;
+    }
+    clean.waiting.insertAll(0, theirs);
+    clean.mergeWaiting();
+    _waiting += clean.waiting.length - note.waiting.length;
+    _notes[note.id] = clean;
+    _say(
+      '${_writerName(owner)}\'s devices note held '
+      '${_count(dropped, 'edit')} by others: dropped.',
+    );
   }
 
   /// Whether every record [note] holds was written by [writer].
@@ -1679,6 +1724,25 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
   /// Records kept but never merged: the last 64.
   final _aside = <({RecordCheck check, Uint8List record})>[];
 
+  /// Drops the change that has waited longest, in any note, and its record.
+  void _dropOldestWaiting() {
+    _Note? oldest;
+    for (final note in _notes.values) {
+      if (note.waiting.isEmpty) continue;
+      if (oldest == null ||
+          note.waiting.first.id.hlc.compareTo(oldest.waiting.first.id.hlc) <
+              0) {
+        oldest = note;
+      }
+    }
+    if (oldest == null) return;
+    final change = oldest.waiting.removeAt(0);
+    if (oldest.records.remove(change.id) case final held?) {
+      _heldBytes -= held.bytes.length;
+    }
+    _waiting--;
+  }
+
   /// Bytes of records received and held, and changes held waiting on others.
   var _heldBytes = 0;
   var _waiting = 0;
@@ -1730,11 +1794,9 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     if (!_notes.containsKey(header.document) && _notes.length >= _mostNotes) {
       throw StateError('This device holds $_mostNotes notes already.');
     }
-    if (_waiting >= _mostWaiting) {
-      throw StateError(
-        'This device holds $_mostWaiting records waiting on others already.',
-      );
-    }
+    // Past the most held waiting, the oldest gives way, rather than refuse
+    // the very record they wait on. Catching up brings it again.
+    if (_waiting >= _mostWaiting) _dropOldestWaiting();
     final note = _notes[header.document] ??= _Note(
       header.document,
       _state.writer,
