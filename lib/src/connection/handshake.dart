@@ -44,12 +44,16 @@ final class ProvedPeer {
 /// the stream ending, or an answer that no target sent. Throws an
 /// [ArgumentError] if no target names a peer other than itself, or more than
 /// [knockSlots] do.
+///
+/// [knock], if given, is the knock for the [targets], made before the line
+/// opened: the other side gives a caller only so long for it.
 Future<ProvedPeer?> callPeer({
   required ByteReader input,
   required Sink<List<int>> output,
   required Iterable<KnockTarget> targets,
+  Knock? knock,
 }) async {
-  final knock = await Knock.start(targets);
+  knock ??= await Knock.start(targets);
   output.add(knock.message);
   final answer = await input.read(answerLength);
   if (answer == null) return null;

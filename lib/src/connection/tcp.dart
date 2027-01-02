@@ -122,12 +122,15 @@ Future<({ProvedPeer peer, SecureLink link})?> dialPeer({
   Duration timeout = ConnectionLimits.defaultHandshakeTime,
 }) async {
   final started = Stopwatch()..start();
+  // Made first: the other side gives a caller only so long for it.
+  final knock = await Knock.start(targets);
   final line = await connectTcp(address, port, timeout: timeout);
   if (line == null) return null;
   final call = await callOver(
     line,
     targets: targets,
     timeout: timeout - started.elapsed,
+    knock: knock,
   );
   if (call == null) return null;
   return (
@@ -167,11 +170,17 @@ Future<PlacedCall?> callOver(
   Line line, {
   required Iterable<KnockTarget> targets,
   Duration timeout = ConnectionLimits.defaultHandshakeTime,
+  Knock? knock,
 }) async {
   final deadline = Timer(timeout, line.destroy);
   final input = ByteReader(line.input);
   try {
-    final peer = await callPeer(input: input, output: line, targets: targets);
+    final peer = await callPeer(
+      input: input,
+      output: line,
+      targets: targets,
+      knock: knock,
+    );
     if (peer == null || !deadline.isActive) {
       line.destroy();
       return null;

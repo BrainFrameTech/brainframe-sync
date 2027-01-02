@@ -733,24 +733,22 @@ final class RecordSession {
     ];
     var wanted = await _notHeld(offer, candidates);
     if (isEnded) return;
-    var waited = false;
-    while (!await _claimAll(offer, wanted)) {
+    final blocked = _claimFree(offer, wanted);
+    if (blocked.isNotEmpty) {
+      // On its way from another connection: waited for, but no longer than
+      // a record may go without a piece. A made-up offer then delays a
+      // record, never withholds it.
+      await _waitForClaims(offer, blocked);
       if (isEnded) return;
-      waited = true;
-    }
-    for (final i in wanted) {
-      _claimed[i] = _keyOf(offer, i);
-    }
-    if (waited) {
-      // What another connection brought meanwhile is held now.
-      final still = (await _notHeld(offer, wanted)).toSet();
+      final still = (await _notHeld(offer, blocked)).toSet();
       if (isEnded) return;
-      for (final i in wanted) {
-        if (!still.contains(i)) _budget.unclaim(_claimed.remove(i)!);
+      for (final i in blocked) {
+        if (still.contains(i)) continue;
+        if (_claimed.remove(i) case final key?) _budget.unclaim(key);
       }
       wanted = [
         for (final i in wanted)
-          if (still.contains(i)) i,
+          if (!blocked.contains(i) || still.contains(i)) i,
       ];
     }
     final bits = Uint8List(9)..[0] = TransportType.want;
@@ -766,30 +764,52 @@ final class RecordSession {
     }
   }
 
-  /// Claims each of [wanted], and says whether it could. If another
-  /// connection is bringing any, claims none, and waits until something is
-  /// freed or the session ends: holding some while waiting for others, two
-  /// connections could each wait on the other.
-  Future<bool> _claimAll(_TheirOffer offer, List<int> wanted) async {
-    final taken = <int>[];
+  /// Claims each of [wanted] no other connection is bringing, and gives
+  /// the rest. Claims are noted at once, so the session's end frees them.
+  List<int> _claimFree(_TheirOffer offer, Iterable<int> wanted) {
+    final blocked = <int>[];
     for (final i in wanted) {
-      if (!_budget.claim(_keyOf(offer, i))) {
-        for (final j in taken) {
-          _budget.unclaim(_keyOf(offer, j));
-        }
-        final freed = Completer<void>();
-        void retry() {
-          if (!freed.isCompleted) freed.complete();
-        }
-
-        _budget.whenFreed(retry);
-        await Future.any([freed.future, done]);
-        _budget.stopWaiting(retry);
-        return false;
+      final key = _keyOf(offer, i);
+      if (_budget.claim(key)) {
+        _claimed[i] = key;
+      } else {
+        blocked.add(i);
       }
-      taken.add(i);
     }
-    return true;
+    return blocked;
+  }
+
+  /// Waits for each of [blocked] to be claimed here, for at most
+  /// [RecordLimits.stallTime], or until the session ends. Those still
+  /// claimed elsewhere then are wanted anyway, unclaimed.
+  Future<void> _waitForClaims(_TheirOffer offer, List<int> blocked) async {
+    var left = [...blocked];
+    var late = false;
+    Completer<void>? wake;
+    void retry() {
+      if (wake case final waiting? when !waiting.isCompleted) {
+        waiting.complete();
+      }
+    }
+
+    final giveUp = Timer(limits.stallTime, () {
+      late = true;
+      retry();
+    });
+    try {
+      while (left.isNotEmpty && !late && !isEnded) {
+        final waiting = wake = Completer<void>();
+        _budget.whenFreed(retry);
+        await Future.any([waiting.future, done]);
+        _budget.stopWaiting(retry);
+        if (isEnded) return;
+        // A failed claim frees nothing, so waking others can't go round.
+        left = _claimFree(offer, left);
+      }
+    } finally {
+      giveUp.cancel();
+      _budget.stopWaiting(retry);
+    }
   }
 
   /// Which of [candidates] the app doesn't hold. Tells of another version
@@ -941,6 +961,8 @@ final class RecordSession {
 
   Future<void> _checkAndSave(_TheirOffer offer, int i, Uint8List record) async {
     final entry = offer.entries[i];
+    final key = _keyOf(offer, i);
+    await _budget.checkTurn(key);
     RecordAnswer answer = const Refused(Refusal.notSaved);
     Future<void>? stillSaving;
     try {
@@ -949,8 +971,9 @@ final class RecordSession {
       // Held until now, even if the session ended meanwhile.
       if (stillSaving == null) {
         _free(i);
+        _budget.checkDone(key);
       } else {
-        _freeOnceSaved(i, stillSaving);
+        _freeOnceSaved(i, stillSaving, () => _budget.checkDone(key));
       }
     }
     _answer(offer, i, answer);
@@ -960,13 +983,14 @@ final class RecordSession {
   /// budget until [saving] ends: a save that timed out may still hold the
   /// record, and a peer could otherwise send records faster than the app
   /// lets them go.
-  void _freeOnceSaved(int i, Future<void> saving) {
+  void _freeOnceSaved(int i, Future<void> saving, void Function() saved) {
     final bytes = _reserved.remove(i);
     final key = _claimed.remove(i);
     _arrived.remove(i);
     void release() {
       if (bytes != null) _budget.release(_peer, bytes);
       if (key != null) _budget.unclaim(key);
+      saved();
     }
 
     saving.then(
@@ -1025,6 +1049,10 @@ final class RecordSession {
     }
     if (check.verdict == Verdict.duplicate) {
       return (Stored(check.verdict, check.reason), null);
+    }
+    // Either may have changed while it was checked.
+    if (isEnded || !_mayExchange()) {
+      return (const Refused(Refusal.notSaved), null);
     }
     final Future<void> saving;
     try {

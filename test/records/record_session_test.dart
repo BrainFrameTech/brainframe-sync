@@ -964,6 +964,161 @@ void main() {
       expect(b2.others.single.held, v1.hash);
     }, timeout: short);
 
+    test('three devices offering the same records all finish', () async {
+      // Each waiting connection claims what it can and frees nothing,
+      // so two that wait never wake each other round and round.
+      final budget = RecordBudget();
+      final (c1, d1) = MemoryChannel.pair();
+      final (c2, d2) = MemoryChannel.pair();
+      final (c3, d3) = MemoryChannel.pair();
+      final x = Device(channel: c1);
+      final y = Device(channel: c2);
+      final z = Device(channel: c3);
+      final b1 = Device(channel: d1, budget: budget, peer: 'x');
+      final b2 = Device(channel: d2, budget: budget, peer: 'y');
+      final b3 = Device(channel: d3, budget: budget, peer: 'z');
+      b2.policy.records = b1.policy.records;
+      b3.policy.records = b1.policy.records;
+      final e1 = await x.write(1);
+      final e2 = await x.write(2);
+      for (final d in [y, z]) {
+        for (final e in [e1, e2]) {
+          d.store.records[(document, e.edit)] =
+              x.store.records[(document, e.edit)]!;
+        }
+      }
+      final hold = b1.store.holdSaves = Completer();
+      final first = x.session.offer(document, [e1, e2]);
+      while (b1.store.saveCalls == 0) {
+        await pumpEventQueue();
+      }
+      final second = y.session.offer(document, [e1, e2]);
+      final third = z.session.offer(document, [e1, e2]);
+      await pumpEventQueue(times: 50);
+      // The second save takes real time, as a disk would.
+      b1.store.onSave = () {
+        final slow = b1.store.holdSaves = Completer();
+        Timer(const Duration(milliseconds: 100), slow.complete);
+      };
+      hold.complete();
+      await Future.wait([first, second, third]);
+      expect(budget.claimed, 0);
+      expect(budget.checking, 0);
+    }, timeout: short);
+
+    test('a session that ends as it claims leaves nothing claimed', () async {
+      for (final how in ['close', 'hang up', 'break']) {
+        for (var k = 0; k < 40; k++) {
+          final budget = RecordBudget();
+          final (raw, theirs) = MemoryChannel.pair();
+          final b = Device(channel: theirs, budget: budget, peer: 'h');
+          await raw.send(helloFor(Device.limits0));
+          await pumpEventQueue();
+          await raw.send(offerMessage([fakeEntry(1, 100), fakeEntry(2, 100)]));
+          for (var i = 0; i < k; i++) {
+            await null;
+          }
+          switch (how) {
+            case 'close':
+              b.session.close();
+            case 'hang up':
+              raw.close();
+            default:
+              await raw.send([99]);
+          }
+          await pumpEventQueue(times: 50);
+          expect(b.session.isEnded, isTrue);
+          expect(budget.claimed, 0, reason: '$how after $k');
+        }
+      }
+    }, timeout: short);
+
+    test(
+      'two made-up offers taking turns keep no record from arriving',
+      () async {
+        final budget = RecordBudget();
+        const limits = RecordLimits(stallTime: Duration(milliseconds: 200));
+        final ended = <MemoryChannel>[];
+        Future<void> hostile(String name, int l, int length) async {
+          final (raw, theirs) = MemoryChannel.pair();
+          ended.add(raw);
+          Device(channel: theirs, budget: budget, peer: name, limits: limits);
+          await raw.send(helloFor(Device.limits0));
+          await raw.send(offerMessage([fakeEntry(l, length)]));
+          while (true) {
+            final message = await raw.receive();
+            if (message == null) return;
+            // Dropped as stalled: offered again at once.
+            if (message[0] == TransportType.answer) {
+              await raw.send(offerMessage([fakeEntry(l, length)]));
+            }
+          }
+        }
+
+        final (c2, d2) = MemoryChannel.pair();
+        final y = Device(channel: c2);
+        final b = Device(
+          channel: d2,
+          budget: budget,
+          peer: 'y',
+          limits: limits,
+        );
+        final r1 = await y.write(1);
+        final r2 = await y.write(2);
+        unawaited(hostile('h1', 1, r1.length));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        unawaited(hostile('h2', 2, r2.length));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(await y.session.offer(document, [r1, r2]), [
+          const Stored(Verdict.accepted, VerdictReason.checksOut),
+          const Stored(Verdict.accepted, VerdictReason.checksOut),
+        ]);
+        expect(b.store.saveCalls, 2);
+        for (final raw in ended) {
+          raw.close();
+        }
+      },
+      timeout: short,
+    );
+
+    test('two versions of one edit, the second wanted after waiting, are '
+        'checked one after the other', () async {
+      final budget = RecordBudget();
+      final (c1, d1) = MemoryChannel.pair();
+      final (c2, d2) = MemoryChannel.pair();
+      final x = Device(channel: c1);
+      final y = Device(channel: c2);
+      final b1 = Device(channel: d1, budget: budget, peer: 'x');
+      final b2 = Device(
+        channel: d2,
+        budget: budget,
+        peer: 'y',
+        limits: const RecordLimits(stallTime: Duration(milliseconds: 100)),
+      );
+      b2.policy.records = b1.policy.records;
+      final v1 = await x.write(1, payload: 8);
+      final v2 = await y.write(1, payload: 9);
+      final hold = b1.store.holdSaves = Completer();
+      final first = x.session.offer(document, [v1]);
+      while (b1.store.saveCalls == 0) {
+        await pumpEventQueue();
+      }
+      // Waits no longer than its stall time, so comes while the first is
+      // still being saved, and waits for its turn to be checked.
+      final second = y.session.offer(document, [v2]);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(b2.store.saveCalls, 0);
+      hold.complete();
+      expect(await first, [
+        const Stored(Verdict.accepted, VerdictReason.checksOut),
+      ]);
+      // Checked once the first is saved: another version of it.
+      expect(await second, [
+        const Stored(Verdict.conflicting, VerdictReason.editDiffers),
+      ]);
+      expect(budget.checking, 0);
+    }, timeout: short);
+
     test('another version of an edit held is not fetched, but told', () async {
       final (a, b) = pair();
       final one = await a.write(1);

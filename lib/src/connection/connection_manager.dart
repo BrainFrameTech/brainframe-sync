@@ -705,9 +705,10 @@ final class ConnectionManager implements CallAnswerer {
             (wasKnown && _knownAt.containsKey(key)));
     // Asked before the address counts as in a round: if the app fails, the
     // round never starts, rather than leave the address in one for good.
-    final Iterable<LocalEngram> engrams;
+    final List<LocalEngram> engrams;
     try {
-      engrams = _engrams();
+      // Read now, whole, so a list that fails as it is read fails here.
+      engrams = _engrams().toList();
     } on Object catch (error, stack) {
       _onAppError(error, stack);
       return;
@@ -908,6 +909,10 @@ final class ConnectionManager implements CallAnswerer {
       // Each wait is a chance for the call to stop holding: then whatever it
       // opened is closed, and it learns nothing.
       if (!holds()) return nothing;
+      // Made before the line opens: the other side gives a caller 3 seconds
+      // for its knock, and making one takes a slow device a while.
+      final knock = await Knock.start(missing);
+      if (!holds()) return nothing;
       final line = await _connect(address, port);
       if (!holds()) {
         line?.destroy();
@@ -918,6 +923,7 @@ final class ConnectionManager implements CallAnswerer {
         line,
         targets: missing,
         timeout: limits.handshakeTime,
+        knock: knock,
       );
       if (!holds()) {
         line.destroy();
@@ -971,16 +977,25 @@ final class ConnectionManager implements CallAnswerer {
     // app said membership changed while it answered, since the answer may
     // be from before.
     final stale = _stale.remove(line);
+    bool stillHeld() {
+      try {
+        return _engrams().any(
+          (engram) =>
+              engram.ensemble == peer.ensemble &&
+              engram.key.publicKey == peer.local.publicKey,
+        );
+      } on Object catch (error, stack) {
+        _onAppError(error, stack);
+        return false;
+      }
+    }
+
     if (_registering.remove(line) == null ||
         stale ||
         !(holds?.call() ?? true) ||
         _closed ||
         standing == Standing.stranger ||
-        !_engrams().any(
-          (engram) =>
-              engram.ensemble == peer.ensemble &&
-              engram.key.publicKey == peer.local.publicKey,
-        )) {
+        !stillHeld()) {
       line.destroy();
       return _Registered.refused;
     }

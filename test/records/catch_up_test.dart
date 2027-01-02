@@ -783,6 +783,8 @@ void main() {
         expect(b.app.unaccepted, isEmpty);
         final offers = a.channel.sent.where((m) => m[0] == TransportType.offer);
         expect(offers.map((m) => m[17]), [64, 64, 22]);
+        // And not by way of offers that failed.
+        expect(a.errors, isEmpty);
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );

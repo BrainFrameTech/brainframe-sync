@@ -186,10 +186,16 @@ final class Device {
   /// The addresses it tried to open a line to, in order.
   final dialled = <String>[];
 
-  List<LocalEngram> get engrams => [
-    for (final MapEntry(:key, :value) in keys.entries)
-      (ensemble: key, key: value),
-  ];
+  List<LocalEngram> get engrams {
+    if (failEngrams case final error?) throw error;
+    return [
+      for (final MapEntry(:key, :value) in keys.entries)
+        (ensemble: key, key: value),
+    ];
+  }
+
+  /// What asking for [engrams] throws, if anything.
+  Object? failEngrams;
 
   /// Starts its manager, which reaches the others in [network] by address and
   /// port.

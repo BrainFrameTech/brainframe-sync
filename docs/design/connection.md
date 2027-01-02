@@ -277,14 +277,16 @@ given up stops at its next step, but the app's own work can't be stopped, so
 while 16 questions are still unanswered, knocks are refused rather than add to
 them.
 
-**A caller has 3 seconds for each of its messages.** It sends its knock as soon
-as it connects, and its proof as soon as the answer comes. Holding places is
-the attack: without this, an address keeps its 4 places by calling and saying
-nothing, and at one failure every 10 seconds a place, it makes 24 a minute,
-never refused, so 4 addresses hold all 16 for good. At 3 seconds, an address
-that does so makes 30 failures in about 22 seconds and is refused for the rest
-of its minute. Counting a silent call as several failures doesn't work: the
-caller hangs up just before its time is up, and the call fails like any other.
+**A caller has 3 seconds for each of its messages.** It makes its knock
+before it connects, since that takes a slow device a while with 8 members in
+it, and sends it at once; its proof follows as soon as the answer comes.
+Holding places is the attack: without this, an address keeps its 4 places by
+calling and saying nothing, and at one failure every 10 seconds a place, it
+makes 24 a minute, never refused, so 4 addresses hold all 16 for good. At 3
+seconds, an address that does so makes 30 failures in about 22 seconds and is
+refused for the rest of its minute. Counting a silent call as several failures
+doesn't work: the caller hangs up just before its time is up, and the call
+fails like any other.
 
 **A proved call holds no place while the app is asked again** whether it may
 stay. So that wait has its own limits: 10 seconds, and 16 at a time. A call

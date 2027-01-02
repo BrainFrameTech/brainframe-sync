@@ -154,52 +154,64 @@ Future<void> main(List<String> arguments) async {
     final space = line.indexOf(' ');
     final command = space < 0 ? line : line.substring(0, space);
     final rest = space < 0 ? '' : line.substring(space + 1).trim();
-    switch (command) {
-      case '':
-        break;
-      case 'note' when rest.contains(' '):
-        final at = rest.indexOf(' ');
-        await device.write(
-          rest.substring(0, at),
-          rest.substring(at + 1).trim(),
-        );
-      case 'fill' when rest.isNotEmpty:
-        await device.fill(rest);
-      case 'file' when rest.isNotEmpty:
-        await device.share(rest);
-      case 'directory' when rest.isNotEmpty:
-        await device.shareDirectory(rest);
-      case 'show' when rest.isNotEmpty:
-        device.show(rest);
-      case 'list':
-        device.list();
-      case 'peer' when rest.isEmpty:
-        device.invite();
-      case 'peer':
-        await device.admit(rest);
-      case 'devices':
-        device.listDevices();
-      case 'name' when rest.isEmpty:
-        _say('This device is called ${state.name}.');
-      case 'name':
-        await device.rename(rest);
-      case 'call' when rest.isNotEmpty:
-        device.call(rest);
-      case 'offline':
-        await device.offline();
-      case 'online':
-        await device.online();
-      case 'quit':
-        await device.close();
-        exit(0);
-      case 'help':
-        _say(_help);
-      default:
-        _say('Not a command. Type "help" for the commands.');
+    try {
+      await _run(device, state, command, rest);
+    } on Object catch (error) {
+      // What other devices sent may make a command fail; the device stays.
+      _say('That failed: $error');
     }
   }
   await device.close();
   exit(0);
+}
+
+/// Runs [command], with the [rest] of its line.
+Future<void> _run(
+  _Device device,
+  _State state,
+  String command,
+  String rest,
+) async {
+  switch (command) {
+    case '':
+      break;
+    case 'note' when rest.contains(' '):
+      final at = rest.indexOf(' ');
+      await device.write(rest.substring(0, at), rest.substring(at + 1).trim());
+    case 'fill' when rest.isNotEmpty:
+      await device.fill(rest);
+    case 'file' when rest.isNotEmpty:
+      await device.share(rest);
+    case 'directory' when rest.isNotEmpty:
+      await device.shareDirectory(rest);
+    case 'show' when rest.isNotEmpty:
+      device.show(rest);
+    case 'list':
+      device.list();
+    case 'peer' when rest.isEmpty:
+      device.invite();
+    case 'peer':
+      await device.admit(rest);
+    case 'devices':
+      device.listDevices();
+    case 'name' when rest.isEmpty:
+      _say('This device is called ${state.name}.');
+    case 'name':
+      await device.rename(rest);
+    case 'call' when rest.isNotEmpty:
+      device.call(rest);
+    case 'offline':
+      await device.offline();
+    case 'online':
+      await device.online();
+    case 'quit':
+      await device.close();
+      exit(0);
+    case 'help':
+      _say(_help);
+    default:
+      _say('Not a command. Type "help" for the commands.');
+  }
 }
 
 const _help = '''
@@ -224,7 +236,7 @@ String _printable(String line) => line.replaceAll(
   // Controls, and the format characters that reorder or hide text.
   RegExp(
     '[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f'
-    '\u202a-\u202e\u2060-\u2069\ufeff]',
+    '\u2028-\u202e\u2060-\u2069\ufeff]',
   ),
   '?',
 );
@@ -235,7 +247,10 @@ void _say(String line) {
   String two(int n) => '$n'.padLeft(2, '0');
   stdout.writeln(
     '${two(now.hour)}:${two(now.minute)}:${two(now.second)}.'
-    '${'${now.millisecond}'.padLeft(3, '0')} ${_printable(line)}',
+    '${'${now.millisecond}'.padLeft(3, '0')} '
+    // Each line after the first indented past the time, so nothing another
+    // device named can pass for a line of its own.
+    '${_printable(line).replaceAll('\n', '\n${' ' * 13}')}',
   );
 }
 
@@ -696,6 +711,19 @@ final class _Note {
   final waiting = <Change>[];
 
   String get label => meta.value['name'] ?? id.toUlid();
+
+  /// Whether its name and text can be read. A change can be a well-formed
+  /// record and still hold an operation the handlers can't read, and then
+  /// every read of the note would fail.
+  bool get readable {
+    try {
+      meta.value;
+      text.value;
+      return true;
+    } on Object {
+      return false;
+    }
+  }
 
   Iterable<MapEntry<OperationId, _Held>> get merged =>
       records.entries.where((e) => e.value.merged);
@@ -1308,6 +1336,28 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     );
   }
 
+  /// Builds [note] again without the edits in [drop], which made it
+  /// unreadable, and without their records.
+  void _rebuildWithout(_Note note, Set<OperationId> drop) {
+    final clean = _Note(note.id, _state.writer);
+    final kept = [
+      for (final change in note.doc.exportChanges())
+        if (!drop.contains(change.id)) change,
+    ]..sort((a, b) => a.id.hlc.compareTo(b.id.hlc));
+    for (final MapEntry(key: edit, value: held) in note.records.entries) {
+      if (drop.contains(edit)) {
+        _heldBytes -= held.bytes.length;
+      } else {
+        clean.records[edit] = held..merged = false;
+      }
+    }
+    clean.waiting.addAll(note.waiting);
+    clean.waiting.insertAll(0, kept);
+    clean.mergeWaiting();
+    _waiting += clean.waiting.length - note.waiting.length;
+    _notes[note.id] = clean;
+  }
+
   /// Whether every record [note] holds was written by [writer].
   bool _onlyBy(_Note note, PeerId writer) =>
       note.records.keys.every((edit) => edit.peerId == writer);
@@ -1812,6 +1862,16 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
     _waiting++;
     final merged = note.mergeWaiting();
     _waiting -= merged.length;
+    if (merged.isNotEmpty && !note.readable) {
+      _rebuildWithout(note, merged.toSet());
+      _say(
+        '← ${_labelOf(header.document)}, by '
+        '${_writerName(header.edit.peerId)}: $verdict, but it left the note '
+        'unreadable, so it and ${_count(merged.length - 1, 'edit')} merged '
+        'with it are dropped.',
+      );
+      return;
+    }
     _say(
       '← ${note.label}, by ${_writerName(header.edit.peerId)}: $verdict, '
       '${_size(record.length)}'
@@ -2112,6 +2172,8 @@ final class _Device implements RecordPolicy, RecordStore, NoteIndex, FileStore {
         _doneWith(hex);
         continue;
       }
+      // Past the most queued, the rest wait for the note to be read again.
+      if (!directory && _queue.length >= _mostRemembered) continue;
       // Those past the most unpacked at once wait for one to finish.
       if (directory &&
           _trees.length +

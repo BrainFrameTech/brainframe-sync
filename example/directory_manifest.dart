@@ -171,6 +171,11 @@ List<TreeEntry> decodeManifest(Uint8List bytes, {required int fileCap}) {
   if (bytes.length > mostManifestBytes) {
     throw const FormatException('It is longer than a manifest may be.');
   }
+  // Nested no deeper than a manifest is, before it is parsed: a parser
+  // follows nesting as deep as it goes, and a member chooses the bytes.
+  if (_depthOf(bytes) > 3) {
+    throw const FormatException('It isn\'t a manifest: nested too deep.');
+  }
   final Object? json;
   try {
     json = jsonDecode(utf8.decode(bytes));
@@ -266,3 +271,30 @@ Future<Uint8List> _hashOf(Stream<List<int>> bytes) async {
 
 String _hex(List<int> bytes) =>
     bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+
+/// How deeply the JSON in [bytes] nests, outside its strings: a manifest is
+/// an object holding a list of objects, 3.
+int _depthOf(Uint8List bytes) {
+  var depth = 0;
+  var deepest = 0;
+  var inString = false;
+  var escaped = false;
+  for (final byte in bytes) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (byte == 0x5c) {
+        escaped = true;
+      } else if (byte == 0x22) {
+        inString = false;
+      }
+    } else if (byte == 0x22) {
+      inString = true;
+    } else if (byte == 0x7b || byte == 0x5b) {
+      if (++depth > deepest) deepest = depth;
+    } else if (byte == 0x7d || byte == 0x5d) {
+      depth--;
+    }
+  }
+  return deepest;
+}

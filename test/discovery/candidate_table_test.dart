@@ -2,6 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// Stops a test left waiting. One spinning inside fakeAsync never yields to
+// be stopped, so such a test is better kept short.
+@Timeout(Duration(minutes: 1))
+library;
+
 import 'dart:io';
 
 import 'package:brainframe_sync/brainframe_sync.dart';
