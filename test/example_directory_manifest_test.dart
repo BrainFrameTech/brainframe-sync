@@ -191,6 +191,28 @@ void main() {
     );
   });
 
+  test('a manifest nested deeper than one is refused before parsing', () {
+    // Deep enough to overflow a parser's stack, were it parsed.
+    final deep = Uint8List.fromList(
+      utf8.encode('${'[' * 1000000}${']' * 1000000}'),
+    );
+    expect(
+      () => decodeManifest(deep, fileCap: 1 << 20),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('nested too deep'),
+        ),
+      ),
+    );
+    // A string may hold brackets, as a name may.
+    expect(
+      decodeManifest(manifestOf([file('a[[[[b')]), fileCap: 1000),
+      hasLength(1),
+    );
+  });
+
   test('paths that differ only in case are refused', () {
     // On a filesystem that can't tell them apart they'd be one file.
     refuses(manifestOf([file('Report'), file('report')]), 'only in case');

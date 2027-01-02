@@ -326,6 +326,7 @@ final class FileTransfers {
       ..setAll(2 + KeyId.length, fetch.name.bytes);
     setUint64(message, 2 + KeyId.length + FileName.length, size);
     message.setUint32(2 + KeyId.length + FileName.length + 8, from);
+    fetch.asked = true;
     _link.send(bytes);
     _stallClock(fetch);
   }
@@ -362,7 +363,11 @@ final class FileTransfers {
     if (message.length < 3) throw _link.broken('A short file start.');
     final tag = message[1];
     final fetch = _fetch;
-    if (fetch == null || fetch.finished || tag != fetch.tag || fetch.started) {
+    if (fetch == null ||
+        fetch.finished ||
+        tag != fetch.tag ||
+        !fetch.asked ||
+        fetch.started) {
       if (tag == _staleTag && _staleStart) {
         _staleStart = false;
         return;
@@ -864,6 +869,10 @@ final class _Fetch {
   var next = 0;
   var granted = 0;
   var received = 0;
+
+  /// Whether the file was asked for: one held whole is only checked, and a
+  /// start for it is out of turn.
+  var asked = false;
   var started = false;
   var finished = false;
   FileOpener? opener;

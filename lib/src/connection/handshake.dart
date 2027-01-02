@@ -10,6 +10,7 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'byte_reader.dart';
 import 'connection_key.dart';
@@ -43,12 +44,16 @@ final class ProvedPeer {
 /// the stream ending, or an answer that no target sent. Throws an
 /// [ArgumentError] if no target names a peer other than itself, or more than
 /// [knockSlots] do.
+///
+/// [knock], if given, is the knock for the [targets], made before the line
+/// opened: the other side gives a caller only so long for it.
 Future<ProvedPeer?> callPeer({
   required ByteReader input,
   required Sink<List<int>> output,
   required Iterable<KnockTarget> targets,
+  Knock? knock,
 }) async {
-  final knock = await Knock.start(targets);
+  knock ??= await Knock.start(targets);
   output.add(knock.message);
   final answer = await input.read(answerLength);
   if (answer == null) return null;
@@ -87,6 +92,10 @@ Future<ProvedPeer?> callPeer({
 /// or the stream ending. A caller that gets an answer is proved only when its
 /// next message can be read, since a recorded knock can be sent again. Until
 /// then, nothing about it is returned.
+///
+/// Each of the caller's messages must arrive within [callerTime] of being
+/// due, or the call is refused: a caller that says nothing holds a place
+/// only so long.
 Future<({ProvedPeer peer, Standing standing})?> answerCall({
   required ByteReader input,
   required Sink<List<int>> output,
@@ -95,10 +104,29 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
   Compute compute = _atOnce,
   bool Function(EnsembleId ensemble, ConnectionKey caller)? connected,
   Future<void>? givenUp,
+  Duration? callerTime,
 }) async {
   var over = false;
   unawaited(givenUp?.then((_) => over = true));
-  final knock = await input.read(knockLength);
+  // Null if the caller took too long, or the call was given up.
+  Future<Uint8List?> read(int length) async {
+    final bytes = input.read(length);
+    if (callerTime == null) return bytes;
+    final late = Completer<Uint8List?>();
+    final timer = Timer(callerTime, () => late.complete(null));
+    unawaited(
+      givenUp?.then((_) {
+        if (!late.isCompleted) late.complete(null);
+      }),
+    );
+    try {
+      return await Future.any([bytes, late.future]);
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  final knock = await read(knockLength);
   if (knock == null) return null;
   final answered = await compute(() async {
     ({KnockMatch match, Standing standing})? chosen;
@@ -132,7 +160,7 @@ Future<({ProvedPeer peer, Standing standing})?> answerCall({
   final (:match, :standing, :session, :message) = answered;
 
   output.add(message);
-  final confirm = await input.read(confirmLength);
+  final confirm = await read(confirmLength);
   if (confirm == null) return null;
   try {
     await session.decrypt(confirm);

@@ -193,6 +193,8 @@ void main() {
         ));
         a.discover(b);
         async.elapse(const Duration(milliseconds: 50));
+        // Onto a network without B.
+        a.lose(b);
         a.manager.networkChanged();
         async.elapse(const Duration(seconds: 20));
         expect(a.manager.misses, 0);
@@ -350,6 +352,18 @@ void main() {
       final others = [
         for (var i = 0; i < 6; i++) device('10.0.1.$i', only: [ensembles[i]]),
       ];
+      // A chooses in every ensemble, whatever keys came: one that doesn't
+      // leaves out members whose own calls are on their way.
+      for (var i = 0; i < 6; i++) {
+        final (mine, theirs) = (
+          a.keys[ensembles[i]]!,
+          others[i].keys[ensembles[i]]!,
+        );
+        if (mine.publicKey.compareTo(theirs.publicKey) > 0) {
+          a.keys[ensembles[i]] = theirs;
+          others[i].keys[ensembles[i]] = mine;
+        }
+      }
       for (final other in others) {
         befriend(a, other);
       }
@@ -930,6 +944,7 @@ void main() {
       startAll([a, b]);
       a.discover(b);
       async.elapse(const Duration(milliseconds: 500));
+      a.lose(b);
       a.manager.networkChanged();
       async.elapse(const Duration(seconds: 20));
       expect(a.lines.single.destroyed, isTrue);
@@ -951,6 +966,7 @@ void main() {
       a.discover(b);
       async.elapse(const Duration(milliseconds: 100));
       expect(a.manager.beingChecked, 1);
+      a.lose(b);
       a.manager.networkChanged();
       a.policy.releaseHeld();
       async.flushMicrotasks();
@@ -1212,6 +1228,99 @@ void main() {
     });
   });
 
+  test('an app that fails to list its engrams stops no later round', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      startAll([a, b]);
+      a.failEngrams = StateError('no engrams');
+      a.discover(b);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.appErrors, isNotEmpty);
+      expect(a.manager.places, 0);
+      a.failEngrams = null;
+      a.manager.wantsToSend(ensembles[0]);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 1);
+    });
+  });
+
+  group('a change of membership, with 20 connections', () {
+    late Device a;
+
+    void connectTwenty(FakeAsync async) {
+      a = device('10.0.0.1');
+      final others = [for (var i = 2; i < 22; i++) device('10.0.0.$i')];
+      for (final other in others) {
+        befriend(a, other);
+      }
+      startAll([a, ...others]);
+      for (final other in others) {
+        a.discover(other);
+      }
+      // However the keys fall: see "no more than 4 calls".
+      for (var i = 0; i < 90 && a.manager.places < 20; i++) {
+        async.elapse(const Duration(minutes: 1));
+      }
+      expect(a.manager.places, 20);
+    }
+
+    test('keeps them all, asking 16 at a time', () {
+      fakeAsync((async) {
+        connectTwenty(async);
+        final before = a.policy.questions;
+        a.policy.holdsSecond = true;
+        a.manager.membershipChanged(ensembles[0]);
+        async.flushMicrotasks();
+        expect(a.policy.questions - before, 16);
+        // Each answer lets another be asked.
+        a.policy.releaseHeld();
+        async.flushMicrotasks();
+        expect(a.policy.questions - before, 20);
+        a.policy.releaseHeld();
+        async.elapse(const Duration(seconds: 1));
+        expect(a.manager.places, 20);
+      });
+    });
+
+    test('closes those still waiting their turn after 10 seconds', () {
+      fakeAsync((async) {
+        connectTwenty(async);
+        a.policy.stallsSecond = true;
+        a.manager.membershipChanged(ensembles[0]);
+        async.elapse(const Duration(seconds: 9));
+        expect(a.manager.places, 20);
+        async.elapse(const Duration(seconds: 2));
+        // The 16 asked got no answer, and the 4 no turn.
+        expect(a.manager.places, 0);
+      });
+    });
+  });
+
+  test('after a change of network, devices found are called again', () {
+    fakeAsync((async) {
+      final a = device('10.0.0.1');
+      final b = device('10.0.0.2');
+      befriend(a, b);
+      startAll([a, b]);
+      a.discover(b);
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 1);
+      // Both woke from sleep, say: each end's connection is gone.
+      for (final line in a.lines) {
+        line.destroy();
+      }
+      async.elapse(const Duration(seconds: 1));
+      expect(a.manager.places, 0);
+      a.manager.networkChanged();
+      b.manager.networkChanged();
+      // Discovery, seeing the same devices, reports nothing new.
+      async.elapse(const Duration(seconds: 5));
+      expect(a.manager.places, 1);
+    });
+  });
+
   test('a call under way when the network changes is dropped', () {
     fakeAsync((async) {
       final a = device('10.0.0.1');
@@ -1220,6 +1329,7 @@ void main() {
       startAll([a, b], latency: const Duration(milliseconds: 100));
       a.discover(b);
       async.elapse(const Duration(milliseconds: 150));
+      a.lose(b);
       a.manager.networkChanged();
       async.elapse(const Duration(seconds: 20));
       expect(a.manager.places, 0);

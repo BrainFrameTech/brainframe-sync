@@ -343,15 +343,16 @@ final class ConnectionManager implements CallAnswerer {
     return (literal.address, literal);
   }
 
-  /// This device moved to another network, or woke from sleep: what it knew
-  /// about addresses no longer holds. Discovery reports the devices again.
+  /// This device moved to another network, or woke from sleep: what it
+  /// learned about addresses no longer holds. The devices discovery found
+  /// are called again at once, since it reports a device only when it first
+  /// sees it, and one no longer there fails its round like any other.
   void networkChanged() {
     _network++;
     _misses.clear();
     _waits.clear();
     _budget.clear();
     _holds.clear();
-    _devices.clear();
     _paused.clear();
     _skipped.clear();
     _afterOwnCalls.clear();
@@ -367,15 +368,18 @@ final class ConnectionManager implements CallAnswerer {
     for (final known in [..._known.values]) {
       _lookUp(known);
     }
+    if (!_closed) _callAll();
   }
 
   /// Asks the app again about every connection in [ensemble], and closes
   /// those to anyone who is now a stranger, such as a removed member.
   ///
-  /// The connections are asked about all at once, and one the app doesn't
-  /// answer about within [ConnectionLimits.handshakeTime], or can't be asked
-  /// about because [ConnectionLimits.appQuestions] answers are still awaited,
-  /// is closed too. Errors from the app close the connection and pass on.
+  /// The connections are asked about [ConnectionLimits.appQuestions] at a
+  /// time. One the app doesn't answer about within
+  /// [ConnectionLimits.handshakeTime], or that waits as long for its turn to
+  /// be asked about, is closed too: a removed member's connection never
+  /// outlasts an app that stopped answering. Errors from the app close the
+  /// connection and pass on.
   Future<void> membershipChanged(EnsembleId ensemble) async {
     for (final MapEntry(key: line, value: inEnsemble) in _registering.entries) {
       if (inEnsemble == ensemble) _stale.add(line);
@@ -389,7 +393,7 @@ final class ConnectionManager implements CallAnswerer {
         () async {
           final Standing? standing;
           try {
-            standing = await _ask(ensemble, connection.remote);
+            standing = await _askInTurn(ensemble, connection.remote);
           } catch (_) {
             connection.close();
             rethrow;
@@ -403,6 +407,33 @@ final class ConnectionManager implements CallAnswerer {
     ]);
   }
 
+  final _turnFreed = <Completer<void>>[];
+
+  /// As [_ask], once fewer than [ConnectionLimits.appQuestions] answers are
+  /// awaited; null if none is within [ConnectionLimits.handshakeTime].
+  Future<Standing?> _askInTurn(EnsembleId ensemble, ConnectionKey key) async {
+    var late = false;
+    Completer<void>? freed;
+    final giveUp = Timer(limits.handshakeTime, () {
+      late = true;
+      if (freed case final waiting? when !waiting.isCompleted) {
+        waiting.complete();
+      }
+    });
+    try {
+      while (_asking >= limits.appQuestions) {
+        if (_closed || late) return null;
+        final waiting = freed = Completer<void>();
+        _turnFreed.add(waiting);
+        await waiting.future;
+        _turnFreed.remove(waiting);
+      }
+      return await _ask(ensemble, key);
+    } finally {
+      giveUp.cancel();
+    }
+  }
+
   /// Asks the app for the standing of [key] in [ensemble], counting the
   /// question until the app answers, even once given up. Returns null if the
   /// app takes longer than [ConnectionLimits.handshakeTime], or if too many
@@ -413,7 +444,12 @@ final class ConnectionManager implements CallAnswerer {
     // Future.sync, so that an app that throws at once is counted out too.
     return Future.sync(() => _policy.standingOf(ensemble, key))
         .then<Standing?>((standing) => standing)
-        .whenComplete(() => _asking--)
+        .whenComplete(() {
+          _asking--;
+          for (final freed in [..._turnFreed]) {
+            if (!freed.isCompleted) freed.complete();
+          }
+        })
         .timeout(limits.handshakeTime, onTimeout: () => null);
   }
 
@@ -427,6 +463,7 @@ final class ConnectionManager implements CallAnswerer {
     _doorkeeper.close();
     _refresh.cancel();
     networkChanged();
+    _devices.clear();
     _slots.releaseAll();
     for (final line in [..._registering.keys]) {
       line.destroy();
@@ -666,6 +703,16 @@ final class ConnectionManager implements CallAnswerer {
         network == _network &&
         ((name != null && _devices[key] == name) ||
             (wasKnown && _knownAt.containsKey(key)));
+    // Asked before the address counts as in a round: if the app fails, the
+    // round never starts, rather than leave the address in one for good.
+    final List<LocalEngram> engrams;
+    try {
+      // Read now, whole, so a list that fails as it is read fails here.
+      engrams = _engrams().toList();
+    } on Object catch (error, stack) {
+      _onAppError(error, stack);
+      return;
+    }
     _inRound.add(key);
     _waits.started(address);
     var knocked = false;
@@ -676,7 +723,7 @@ final class ConnectionManager implements CallAnswerer {
     // in progress to them, at another address.
     var deferred = false;
     final members = _MemberCursor(
-      _engrams(),
+      engrams,
       _policy,
       limits.handshakeTime,
       _cancelling,
@@ -862,6 +909,10 @@ final class ConnectionManager implements CallAnswerer {
       // Each wait is a chance for the call to stop holding: then whatever it
       // opened is closed, and it learns nothing.
       if (!holds()) return nothing;
+      // Made before the line opens: the other side gives a caller 3 seconds
+      // for its knock, and making one takes a slow device a while.
+      final knock = await Knock.start(missing);
+      if (!holds()) return nothing;
       final line = await _connect(address, port);
       if (!holds()) {
         line?.destroy();
@@ -872,6 +923,7 @@ final class ConnectionManager implements CallAnswerer {
         line,
         targets: missing,
         timeout: limits.handshakeTime,
+        knock: knock,
       );
       if (!holds()) {
         line.destroy();
@@ -925,16 +977,25 @@ final class ConnectionManager implements CallAnswerer {
     // app said membership changed while it answered, since the answer may
     // be from before.
     final stale = _stale.remove(line);
+    bool stillHeld() {
+      try {
+        return _engrams().any(
+          (engram) =>
+              engram.ensemble == peer.ensemble &&
+              engram.key.publicKey == peer.local.publicKey,
+        );
+      } on Object catch (error, stack) {
+        _onAppError(error, stack);
+        return false;
+      }
+    }
+
     if (_registering.remove(line) == null ||
         stale ||
         !(holds?.call() ?? true) ||
         _closed ||
         standing == Standing.stranger ||
-        !_engrams().any(
-          (engram) =>
-              engram.ensemble == peer.ensemble &&
-              engram.key.publicKey == peer.local.publicKey,
-        )) {
+        !stillHeld()) {
       line.destroy();
       return _Registered.refused;
     }
@@ -992,8 +1053,10 @@ final class ConnectionManager implements CallAnswerer {
   }
 
   void _ready(Connection connection) {
-    final others = _byPair[(connection.ensemble, connection.remote)]!;
-    if (others.any((other) => other != connection && other.isReady)) {
+    final others = [
+      ...?_byPair[(connection.ensemble, connection.remote)],
+    ].where((other) => other != connection && other.isReady).toList();
+    if (others.isNotEmpty) {
       // The chooser said "ready" twice, which an honest one never does.
       connection.close();
       return;

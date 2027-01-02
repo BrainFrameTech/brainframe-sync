@@ -220,6 +220,8 @@ final class Connection implements MessageChannel {
       _silenceTimer = Timer(limits.silence, _lose);
       final message = await _link.receive();
       _silenceTimer?.cancel();
+      // Closed while it was being read: the manager has let it go already.
+      if (isClosed) return;
       if (message == null || message.isEmpty) return _lose();
       switch (message[0]) {
         case _pingType when message.length == 1:

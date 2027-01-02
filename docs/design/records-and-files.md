@@ -231,11 +231,20 @@ will drive it.
 - **One offer at a time in each direction.** An offer is answered once with
   the entries wanted, and ends with the last of their answers; then the next
   may follow. So at most 64 records are in play per direction.
-- **Not wanted:** an edit the app holds under any hash, one already on its
-  way from another device, one named twice in the offer, one larger than
-  this device could ever hold, or all of them if the app can't say what it
-  holds in time. So a record two devices offer at once is sent once, and the
-  other offer costs 60 bytes.
+- **Not wanted:** an edit the app holds under any hash, one named twice in
+  the offer, one larger than this device could ever hold, or all of them if
+  the app can't say what it holds in time.
+- **One already on its way from another device is waited for,** for up to
+  10 seconds, a record's stall time, and then asked about again: held by
+  then, it isn't wanted. So a record two devices offer at once is usually
+  sent once. Still on its way after 10 seconds, it is wanted anyway, since
+  an offer isn't signed and the other may be made up: a member can then
+  delay a record, but never keep it from arriving. While one offer waits,
+  the entries no one else is bringing are claimed, and none given back, so
+  two waiting offers can't keep waking each other.
+- **Records of one edit are checked and saved one at a time across all
+  connections.** Two versions arriving at once are then checked one after
+  the other, and the second is seen as conflicting, not accepted twice.
 - **Another version of an edit held is not fetched, but the app is told,**
   as agreed: which note, which edit, and both hashes. It is a warning, not
   proof, since an offer isn't signed; whether to fetch the signed header as

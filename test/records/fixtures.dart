@@ -28,7 +28,10 @@ String toHex(List<int> bytes) =>
 final class FakePolicy implements RecordPolicy {
   final signers = <PeerId, Signer>{};
   final keys = <KeyId, EngramKey>{};
-  final records = <OperationId, RecordHash>{};
+
+  /// What the app holds; two fakes may share one, as one app behind two
+  /// connections.
+  var records = <OperationId, RecordHash>{};
   Completer<void>? hold;
   Completer<void>? holdSigner;
   Duration? keyDelay;

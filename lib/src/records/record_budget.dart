@@ -2,6 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import 'dart:async';
+import 'dart:collection';
+
 import 'engram_limits.dart';
 
 /// The memory every connection's incoming records share
@@ -86,6 +89,10 @@ final class RecordBudget {
     } else {
       _byPeer[peer] = held - bytes;
     }
+    _wake();
+  }
+
+  void _wake() {
     final waiting = [..._waiting];
     _waiting.clear();
     for (final retry in waiting) {
@@ -100,11 +107,46 @@ final class RecordBudget {
   /// on its way from another device isn't wanted again.
   bool claim(Object record) => _arriving.add(record);
 
-  /// Frees [record], once it is answered or its connection closes.
-  void unclaim(Object record) => _arriving.remove(record);
+  /// Frees [record], once it is answered or its connection closes, and lets
+  /// those waiting try again.
+  void unclaim(Object record) {
+    if (_arriving.remove(record)) _wake();
+  }
 
   /// How many records are claimed.
   int get claimed => _arriving.length;
+
+  final _checking = <Object, Queue<Completer<void>>>{};
+
+  /// Waits until no other connection is checking or saving [record], a key
+  /// naming one record in one engram, and then holds it until [checkDone]:
+  /// two versions of one edit arriving at once are checked one after the
+  /// other, so the second is seen as conflicting. Each connection checks
+  /// one record at a time, so at most one waits for each.
+  Future<void> checkTurn(Object record) {
+    final waiting = _checking[record];
+    if (waiting == null) {
+      _checking[record] = Queue();
+      return Future.value();
+    }
+    final turn = Completer<void>();
+    waiting.add(turn);
+    return turn.future;
+  }
+
+  /// Lets the next connection waiting check [record].
+  void checkDone(Object record) {
+    final waiting = _checking[record];
+    if (waiting == null) return;
+    if (waiting.isEmpty) {
+      _checking.remove(record);
+    } else {
+      waiting.removeFirst().complete();
+    }
+  }
+
+  /// How many records are being checked or saved.
+  int get checking => _checking.length;
 
   final _filesArriving = <Object, Object>{};
 

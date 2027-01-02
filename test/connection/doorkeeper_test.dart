@@ -2,6 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// Stops a test left waiting. One spinning inside fakeAsync never yields to
+// be stopped, so such a test is better kept short.
+@Timeout(Duration(minutes: 1))
+library;
+
 import 'dart:async';
 import 'dart:math';
 
@@ -142,8 +147,9 @@ void main() {
     });
   });
 
-  test('a caller has 10 seconds from taking a place, whatever it does', () {
+  test('a caller has 3 seconds for each of its messages', () {
     fakeAsync((async) {
+      expect(limits.callerTime, const Duration(seconds: 3));
       final (silent, _) = arrive('10.0.0.1');
       final (knocking, _) = arrive('10.0.0.2');
       // A real knock, answered, but the proof never follows.
@@ -155,7 +161,7 @@ void main() {
       async.flushMicrotasks();
       expect(knocking.added, hasLength(1));
 
-      async.elapse(limits.handshakeTime - const Duration(milliseconds: 1));
+      async.elapse(limits.callerTime - const Duration(milliseconds: 1));
       expect(silent.destroyed, isFalse);
       expect(knocking.destroyed, isFalse);
       async.elapse(const Duration(milliseconds: 1));
@@ -163,6 +169,31 @@ void main() {
       expect(knocking.destroyed, isTrue);
       expect(doorkeeper().unproved, 0);
       expect(answered, isEmpty);
+    });
+  });
+
+  test('an address holding its places in silence is soon refused', () {
+    fakeAsync((async) {
+      // Each silent call fails after 3 seconds, so its 4 places make 30
+      // failures within 24 seconds, not the 24 a minute of 10 seconds each.
+      var refusedAt = -1;
+      var live = <FakeLine>[];
+      for (var second = 0; second < 60 && refusedAt < 0; second++) {
+        // A new call whenever one of its places is free.
+        live = [
+          for (final line in live)
+            if (!line.destroyed) line,
+        ];
+        while (refusedAt < 0 && live.length < limits.unprovedFromOneAddress) {
+          final (line, _) = arrive('10.0.0.1');
+          if (line.destroyed) refusedAt = second;
+          live.add(line);
+        }
+        async.elapse(const Duration(seconds: 1));
+      }
+      expect(refusedAt, inInclusiveRange(0, 24));
+      final (other, _) = arrive('10.0.0.2');
+      expect(other.destroyed, isFalse);
     });
   });
 
@@ -293,6 +324,8 @@ void main() {
       doorkeeper().close();
       expect(waiting.every((line) => line.destroyed), isTrue);
       expect(doorkeeper().unproved, 0);
+      // Each call's wait for its caller stops as the call is given up.
+      async.flushMicrotasks();
       expect(async.pendingTimers, isEmpty);
       final (late, _) = arrive('10.0.0.5');
       expect(late.destroyed, isTrue);

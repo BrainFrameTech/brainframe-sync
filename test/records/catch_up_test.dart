@@ -58,6 +58,12 @@ final class Notes implements RecordStore, NoteIndex {
 
   /// While set, saves wait for it.
   Completer<void>? holdSaves;
+
+  /// The note whose saves [holdSaves] holds, or null for every note.
+  DocumentId? holdOnly;
+
+  /// How many saves began.
+  var saveCalls = 0;
   Object? failEditsAfter;
   Object? failHeads;
   var endlessHeads = false;
@@ -238,8 +244,11 @@ final class Notes implements RecordStore, NoteIndex {
     RecordCheck check,
     Uint8List record,
   ) async {
-    await holdSaves?.future;
+    saveCalls++;
     final header = check.header!;
+    if (holdOnly == null || header.document == holdOnly) {
+      await holdSaves?.future;
+    }
     if (check.verdict != Verdict.accepted) {
       unaccepted.add(check);
       return;
@@ -774,6 +783,8 @@ void main() {
         expect(b.app.unaccepted, isEmpty);
         final offers = a.channel.sent.where((m) => m[0] == TransportType.offer);
         expect(offers.map((m) => m[17]), [64, 64, 22]);
+        // And not by way of offers that failed.
+        expect(a.errors, isEmpty);
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );
@@ -827,6 +838,38 @@ void main() {
       await ra;
       expect(heldBy(b), heldBy(a));
     }, timeout: short);
+
+    test(
+      'catching up offers even with the app\'s offers all waiting',
+      () async {
+        final (a, b) = nodes();
+        await a.chain(noteAt(1), 1, 3);
+        final own = await a.write(noteAt(3), 500);
+        final hold = b.app.holdSaves = Completer();
+        b.app.holdOnly = noteAt(3);
+        Future<List<RecordAnswer>> offerOwn() => a.session.offer(noteAt(3), [
+          (edit: own.edit, hash: own.hash, length: own.bytes.length),
+        ]);
+        // One offer held in b's save, and every place behind it taken, before
+        // catching up offers anything.
+        final offered = [offerOwn()];
+        await pumpEventQueue(times: 1);
+        for (var i = 0; i < maxOffersWaiting; i++) {
+          offered.add(offerOwn());
+        }
+        final (ra, rb) = (a.session.caughtUp!, b.session.caughtUp!);
+        while (b.app.saveCalls == 0) {
+          await pumpEventQueue();
+        }
+        hold.complete();
+        await Future.wait(offered);
+        expect((await rb).complete, isTrue);
+        await ra;
+        expect(heldBy(b), heldBy(a));
+        expect(a.errors, isEmpty);
+      },
+      timeout: short,
+    );
 
     test('records all refused before still end with caught up', () async {
       final (a, b) = nodes();
